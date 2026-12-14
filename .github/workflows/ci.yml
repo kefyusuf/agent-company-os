@@ -30,16 +30,21 @@ jobs:
       - name: Lint (ruff)
         run: python -m ruff check company_os tests scripts
 
+      - name: Format check (ruff format)
+        run: python -m ruff format --check company_os tests scripts
+
       - name: Type check (mypy, runtime package)
         run: python -m mypy
 
       - name: Full deterministic suite
         run: python -m unittest discover -s tests -q
 
-      - name: Coverage on company_os
+      - name: Coverage on company_os (branch, per-module floors)
         run: |
           coverage run --source=company_os -m unittest discover -s tests -q
           coverage report --fail-under=85
+          coverage json -o .local/coverage.json
+          python scripts/coverage_floor.py .local/coverage.json
 
       - name: Offline verification gate (inventory + suite + syntax)
         run: python scripts/verify.py --output .local/verification.json

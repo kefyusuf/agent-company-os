@@ -23,6 +23,7 @@ Boundary rules, all fail-closed BEFORE any network activity:
   map to ``failed``; 408/429, 5xx, timeouts and connection errors map to
   ``unknown``. Nothing is ever auto-retried.
 """
+
 from __future__ import annotations
 
 import functools
@@ -35,7 +36,8 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Callable, Protocol, runtime_checkable
+from collections.abc import Callable
+from typing import Any, Protocol, runtime_checkable
 
 LOOPBACK_HOSTS = frozenset({'127.0.0.1', 'localhost', '::1'})
 DENY_4XX = frozenset({400, 401, 403, 404, 405, 406, 409, 410, 418, 422})
@@ -57,9 +59,15 @@ def _is_denied_address(address_text: str) -> bool:
     address = ipaddress.ip_address(address_text)
     if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
         address = address.ipv4_mapped
-    return (not address.is_global or address.is_private or address.is_loopback
-            or address.is_link_local or address.is_reserved
-            or address.is_multicast or address.is_unspecified)
+    return (
+        not address.is_global
+        or address.is_private
+        or address.is_loopback
+        or address.is_link_local
+        or address.is_reserved
+        or address.is_multicast
+        or address.is_unspecified
+    )
 
 
 def _sanitize_request_id(raw: str | None) -> str | None:
@@ -71,18 +79,17 @@ def _sanitize_request_id(raw: str | None) -> str | None:
 class _PinnedHTTPConnection(http.client.HTTPConnection):
     """HTTP connection pinned to a pre-validated address (T-PR3 Q3)."""
 
-    def __init__(self, host: str, *args, pinned_ip: str | None = None, **kwargs):
+    def __init__(self, host: str, *args: Any, pinned_ip: str | None = None, **kwargs: Any) -> None:
         super().__init__(host, *args, **kwargs)
         self._pinned_ip = pinned_ip
 
-    def connect(self):
+    def connect(self) -> None:
         if self._pinned_ip is None:
             super().connect()
             return
-        self.sock = socket.create_connection((self._pinned_ip, self.port),
-                                             self.timeout)
-        if self._tunnel_host:
-            self._tunnel()
+        self.sock = socket.create_connection((self._pinned_ip, self.port), self.timeout)
+        if self._tunnel_host:  # type: ignore[attr-defined]  # http.client private, set by HTTPConnection.__init__ when _tunnel_host arg given
+            self._tunnel()  # type: ignore[attr-defined]
 
 
 class _PinnedHTTPSConnection(http.client.HTTPSConnection):
@@ -92,19 +99,18 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
     (self.host) — the pin changes where we connect, never whom we verify.
     """
 
-    def __init__(self, host: str, *args, pinned_ip: str | None = None, **kwargs):
+    def __init__(self, host: str, *args: Any, pinned_ip: str | None = None, **kwargs: Any) -> None:
         super().__init__(host, *args, **kwargs)
         self._pinned_ip = pinned_ip
 
-    def connect(self):
+    def connect(self) -> None:
         if self._pinned_ip is None:
             super().connect()
             return
-        self.sock = socket.create_connection((self._pinned_ip, self.port),
-                                             self.timeout)
-        if self._tunnel_host:
-            self._tunnel()
-        self.sock = self._context.wrap_socket(self.sock, server_hostname=self.host)
+        self.sock = socket.create_connection((self._pinned_ip, self.port), self.timeout)
+        if self._tunnel_host:  # type: ignore[attr-defined]
+            self._tunnel()  # type: ignore[attr-defined]
+        self.sock = self._context.wrap_socket(self.sock, server_hostname=self.host)  # type: ignore[attr-defined]
 
 
 class _PinnedHTTPHandler(urllib.request.HTTPHandler):
@@ -114,9 +120,8 @@ class _PinnedHTTPHandler(urllib.request.HTTPHandler):
         super().__init__()
         self._pinned_ip = pinned_ip
 
-    def http_open(self, req):
-        return self.do_open(
-            functools.partial(_PinnedHTTPConnection, pinned_ip=self._pinned_ip), req)
+    def http_open(self, req: urllib.request.Request) -> Any:
+        return self.do_open(functools.partial(_PinnedHTTPConnection, pinned_ip=self._pinned_ip), req)
 
 
 class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
@@ -126,9 +131,8 @@ class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
         super().__init__()
         self._pinned_ip = pinned_ip
 
-    def https_open(self, req):
-        return self.do_open(
-            functools.partial(_PinnedHTTPSConnection, pinned_ip=self._pinned_ip), req)
+    def https_open(self, req: urllib.request.Request) -> Any:
+        return self.do_open(functools.partial(_PinnedHTTPSConnection, pinned_ip=self._pinned_ip), req)
 
 
 class _DenyRedirects(urllib.request.HTTPRedirectHandler):
@@ -137,9 +141,8 @@ class _DenyRedirects(urllib.request.HTTPRedirectHandler):
     never followed. The surfaced outcome maps to 'unknown' — the effect state
     is genuinely undetermined once a provider starts redirecting."""
 
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        raise urllib.error.HTTPError(req.full_url, code,
-                                     'TRANSPORT_REDIRECT_DENIED', headers, fp)
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+        raise urllib.error.HTTPError(req.full_url, code, 'TRANSPORT_REDIRECT_DENIED', headers, fp)
 
 
 @runtime_checkable
@@ -167,20 +170,23 @@ class ExternalHttpTransport:
     their documented exception.
     """
 
-    def __init__(self, *, endpoints: dict[str, str],
-                 allowed_origins: frozenset[str] | set[str],
-                 credential_resolver: Callable[[str], str | None],
-                 timeout_seconds: float = 5.0,
-                 resolver: Callable[[str], list[str]] | None = None,
-                 allowed_resources: dict[str, frozenset[str] | set[str]] | None = None):
+    def __init__(
+        self,
+        *,
+        endpoints: dict[str, str],
+        allowed_origins: frozenset[str] | set[str],
+        credential_resolver: Callable[[str], str | None],
+        timeout_seconds: float = 5.0,
+        resolver: Callable[[str], list[str]] | None = None,
+        allowed_resources: dict[str, frozenset[str] | set[str]] | None = None,
+    ):
         self.endpoints = dict(endpoints)
         self.allowed_origins = frozenset(allowed_origins)
         self.credential_resolver = credential_resolver
         self.timeout_seconds = timeout_seconds
         self.resolver = resolver or _default_resolver
         self.allowed_resources = (
-            {k: frozenset(v) for k, v in allowed_resources.items()}
-            if allowed_resources is not None else None
+            {k: frozenset(v) for k, v in allowed_resources.items()} if allowed_resources is not None else None
         )
         self._history: list[dict] = []
 
@@ -203,19 +209,19 @@ class ExternalHttpTransport:
         return addresses[0]
 
     @staticmethod
-    def _pinned_handler(url: str,
-                        pinned_ip: str | None) -> urllib.request.BaseHandler:
+    def _pinned_handler(url: str, pinned_ip: str | None) -> urllib.request.BaseHandler:
         parsed = urllib.parse.urlparse(url)
         if parsed.scheme == 'https':
             return _PinnedHTTPSHandler(pinned_ip)
         return _PinnedHTTPHandler(pinned_ip)
 
-    def _open_pinned(self, url: str, request: urllib.request.Request):
+    def _open_pinned(self, url: str, request: urllib.request.Request) -> Any:
         pinned = self._validated_address(url)
         opener = urllib.request.build_opener(
-            urllib.request.ProxyHandler({}),
-            _DenyRedirects,
-            self._pinned_handler(url, pinned))
+            urllib.request.ProxyHandler({}), _DenyRedirects, self._pinned_handler(url, pinned)
+        )
+        # Only allowlisted, address-pinned endpoints reach this opener
+        # (ProxyHandler disabled, redirects denied, scheme checked upstream).
         return opener.open(request, timeout=self.timeout_seconds)
 
     def transport_key(self, attempt_id: str) -> str:
@@ -239,8 +245,11 @@ class ExternalHttpTransport:
 
     def _credential(self, url: str) -> str:
         credential = self.credential_resolver(url)
-        if (not isinstance(credential, str) or not credential.strip()
-                or any(ord(c) < 32 or ord(c) == 127 for c in credential)):
+        if (
+            not isinstance(credential, str)
+            or not credential.strip()
+            or any(ord(c) < 32 or ord(c) == 127 for c in credential)
+        ):
             raise ValueError('TRANSPORT_CREDENTIAL_UNAVAILABLE')
         return credential
 
@@ -261,38 +270,47 @@ class ExternalHttpTransport:
         url = self._endpoint(attempt['action'])
         credential = self._credential(url)
         transport_key = attempt['transport_key']
-        adapter_ref = 'HTTP-%04d' % (len(self._history) + 1)
-        body = json.dumps({'attempt_id': attempt['attempt_id'],
-                           'resource_id': attempt['resource_id'],
-                           'payload_digest': attempt['payload_digest']}).encode('utf-8')
-        request = urllib.request.Request(
-            url, data=body, method='POST',
-            headers={'Content-Type': 'application/json',
-                     'Idempotency-Key': transport_key,
-                     'Authorization': 'Bearer ' + credential})
+        adapter_ref = f'HTTP-{len(self._history) + 1:04d}'
+        body = json.dumps(
+            {
+                'attempt_id': attempt['attempt_id'],
+                'resource_id': attempt['resource_id'],
+                'payload_digest': attempt['payload_digest'],
+            }
+        ).encode('utf-8')
+        request = urllib.request.Request(  # noqa: S310 - fixed allowlisted endpoint, scheme pinned in _endpoint/_open_pinned
+            url,
+            data=body,
+            method='POST',
+            headers={
+                'Content-Type': 'application/json',
+                'Idempotency-Key': transport_key,
+                'Authorization': 'Bearer ' + credential,
+            },
+        )
         outcome, request_id = self._send(request, url)
-        evidence_ref = ('evidence:' + request_id) if request_id \
-            else 'evidence:' + adapter_ref
-        self._history.append({'adapter_ref': adapter_ref,
-                              'action': attempt['action'],
-                              'outcome': outcome,
-                              'attempt_id': attempt.get('attempt_id'),
-                              'transport_key': transport_key,
-                              'endpoint': url,
-                              'credential_used': True,
-                              'evidence_ref': evidence_ref})
-        return {'outcome': outcome, 'adapter_ref': adapter_ref,
-                'evidence_ref': evidence_ref}
+        evidence_ref = ('evidence:' + request_id) if request_id else 'evidence:' + adapter_ref
+        self._history.append(
+            {
+                'adapter_ref': adapter_ref,
+                'action': attempt['action'],
+                'outcome': outcome,
+                'attempt_id': attempt.get('attempt_id'),
+                'transport_key': transport_key,
+                'endpoint': url,
+                'credential_used': True,
+                'evidence_ref': evidence_ref,
+            }
+        )
+        return {'outcome': outcome, 'adapter_ref': adapter_ref, 'evidence_ref': evidence_ref}
 
-    def _send(self, request: urllib.request.Request,
-              url: str) -> tuple[str, str | None]:
+    def _send(self, request: urllib.request.Request, url: str) -> tuple[str, str | None]:
         try:
             with self._open_pinned(url, request) as resp:
                 request_id = _sanitize_request_id(resp.headers.get('X-Request-Id'))
                 return 'succeeded', request_id
         except urllib.error.HTTPError as exc:
-            request_id = _sanitize_request_id(
-                exc.headers.get('X-Request-Id') if exc.headers else None)
+            request_id = _sanitize_request_id(exc.headers.get('X-Request-Id') if exc.headers else None)
             if exc.code in DENY_4XX:
                 return 'failed', request_id
             return 'unknown', request_id
@@ -314,31 +332,28 @@ class ExternalHttpTransport:
                 seen.add(url)
                 outcome_opt = self._query_provider_if_present(url, record_ref)
                 if outcome_opt is not None:
-                    return {'outcome': outcome_opt,
-                            'adapter_ref': 'HTTP-RECOVERED-' + record_ref}
+                    return {'outcome': outcome_opt, 'adapter_ref': 'HTTP-RECOVERED-' + record_ref}
         return None
 
-    def _query_provider_if_present(self, url: str,
-                                   transport_key: str) -> str | None:
-        request = urllib.request.Request(
-            url, method='GET', headers={'X-Idempotency-Key': transport_key})
+    def _query_provider_if_present(self, url: str, transport_key: str) -> str | None:
+        request = urllib.request.Request(  # noqa: S310 - fixed allowlisted endpoint, scheme pinned in _endpoint/_open_pinned
+            url, method='GET', headers={'X-Idempotency-Key': transport_key}
+        )
         try:
             with self._open_pinned(url, request) as resp:
                 data = json.loads(resp.read().decode('utf-8'))
                 if not isinstance(data, dict):
                     return 'unknown'
                 outcome = data.get('outcome')
-                return outcome if outcome in ('succeeded', 'failed', 'unknown') \
-                    else 'unknown'
+                return outcome if outcome in ('succeeded', 'failed', 'unknown') else 'unknown'
         except urllib.error.HTTPError as exc:
             if exc.code == 404:
                 return None
             return 'unknown'
-        except (urllib.error.URLError, TimeoutError,
-                ConnectionError, OSError, ValueError):
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError, ValueError):
             return 'unknown'
 
-    def _read_bounded(self, resp, deadline: float) -> bytes:
+    def _read_bounded(self, resp: Any, deadline: float) -> bytes:
         chunks: list[bytes] = []
         total = 0
         while True:
@@ -356,10 +371,9 @@ class ExternalHttpTransport:
     def _query_provider(self, url: str, transport_key: str) -> str:
         """Status query against the provider; failures stay 'unknown' (G-T5)."""
         credential = self._credential(url)
-        request = urllib.request.Request(
-            url, method='GET',
-            headers={'X-Idempotency-Key': transport_key,
-                     'Authorization': 'Bearer ' + credential})
+        request = urllib.request.Request(  # noqa: S310 - fixed allowlisted endpoint, scheme pinned in _endpoint/_open_pinned
+            url, method='GET', headers={'X-Idempotency-Key': transport_key, 'Authorization': 'Bearer ' + credential}
+        )
         deadline = time.monotonic() + self.timeout_seconds
         try:
             with self._open_pinned(url, request) as resp:
@@ -368,10 +382,8 @@ class ExternalHttpTransport:
                 if not isinstance(data, dict):
                     return 'unknown'
                 outcome = data.get('outcome')
-                return outcome if outcome in ('succeeded', 'failed', 'unknown') \
-                    else 'unknown'
-        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError,
-                ConnectionError, OSError, ValueError):
+                return outcome if outcome in ('succeeded', 'failed', 'unknown') else 'unknown'
+        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, ConnectionError, OSError, ValueError):
             return 'unknown'
 
     def status(self, adapter_ref: str) -> dict | None:

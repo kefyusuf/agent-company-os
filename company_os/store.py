@@ -4,16 +4,17 @@ The Actor is asserted by a trusted caller: real authentication, full policy
 resolution, approvals and live external operations are NOT implemented.
 Never serve this class directly to untrusted clients.
 """
+
 from __future__ import annotations
 
 import hashlib
 import json
 import sqlite3
+from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Iterator
 
 
 class DomainError(Exception):
@@ -151,8 +152,7 @@ def apply_migrations(db: sqlite3.Connection) -> None:
 
 
 def canonical(value: object) -> str:
-    return json.dumps(value, sort_keys=True, separators=(",", ":"),
-                      ensure_ascii=False, allow_nan=False)
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
 
 
 class Store:
@@ -203,15 +203,14 @@ class Store:
             else:
                 self.db.commit()
 
-    def audit(self, company: str, kind: str, item: str, event: str, actor: str, payload: dict):
+    def audit(self, company: str, kind: str, item: str, event: str, actor: str, payload: dict) -> None:
         self.db.execute(
             '''INSERT INTO audit_events(company_id,aggregate_type,aggregate_id,
                event_type,actor_ref,payload,occurred_at) VALUES (?,?,?,?,?,?,?)''',
-            (company,kind,item,event,actor,canonical(payload),
-             datetime.now(timezone.utc).isoformat()))
+            (company, kind, item, event, actor, canonical(payload), datetime.now(UTC).isoformat()),
+        )
 
-    def refund_policy_budget(self, company: str, units: int, actor_ref: str,
-                             attempt_id: str) -> None:
+    def refund_policy_budget(self, company: str, units: int, actor_ref: str, attempt_id: str) -> None:
         """Single encapsulated interface for returning reserved policy budget.
 
         Operations code must not issue its own policy_budgets UPDATEs: the
@@ -221,86 +220,116 @@ class Store:
         if units < 0:
             raise DomainError('POLICY_BUDGET_REFUND_INVALID')
         cursor = self.db.execute(
-            'UPDATE policy_budgets SET remaining_units=remaining_units+? WHERE company_id=?',
-            (units, company))
+            'UPDATE policy_budgets SET remaining_units=remaining_units+? WHERE company_id=?', (units, company)
+        )
         if cursor.rowcount != 1:
             raise DomainError('POLICY_BUDGET_NOT_FOUND')
-        self.audit(company, 'policy_budget', company, 'operation.cost_refunded',
-                   actor_ref, {'attempt_id': attempt_id, 'units': units})
+        self.audit(
+            company,
+            'policy_budget',
+            company,
+            'operation.cost_refunded',
+            actor_ref,
+            {'attempt_id': attempt_id, 'units': units},
+        )
 
-    def bootstrap(self, company: str, positions: list[tuple[str,str,str|None,str,str]]) -> Actor:
+    def bootstrap(self, company: str, positions: list[tuple[str, str, str | None, str, str]]) -> Actor:
         """Fixture-only single-transaction setup, never a public provisioning API."""
         if not self.fixture_bootstrap:
             raise DomainError('BOOTSTRAP_DISABLED')
         if not positions:
             raise DomainError('ORG_CEO_REQUIRED')
         for _pid, role, manager, _agent, _appt in positions:
-            if (role=='core.ceo@1') != (manager is None):
+            if (role == 'core.ceo@1') != (manager is None):
                 raise DomainError('ORG_INVALID_ROOT')
         ceo_entries = [p for p in positions if p[1] == 'core.ceo@1']
         if len(ceo_entries) != 1:
             raise DomainError('ORG_CEO_REQUIRED')
         try:
             with self.tx():
-                self.db.execute('INSERT INTO companies(id) VALUES (?)',(company,))
-                self.audit(company,'company',company,'company.provisioned','system:fixture',{})
-                for pid,role,manager,agent,appt in positions:
-                    if (role=='core.ceo@1') != (manager is None):
+                self.db.execute('INSERT INTO companies(id) VALUES (?)', (company,))
+                self.audit(company, 'company', company, 'company.provisioned', 'system:fixture', {})
+                for pid, role, manager, agent, appt in positions:
+                    if (role == 'core.ceo@1') != (manager is None):
                         raise DomainError('ORG_INVALID_ROOT')
-                    self.db.execute('INSERT INTO positions VALUES (?,?,?,?)',(company,pid,role,manager))
-                    self.db.execute('INSERT INTO agents VALUES (?,?,?)',(company,agent,'permanent'))
-                    self.db.execute('INSERT INTO appointments VALUES (?,?,?,?,?)',(company,appt,agent,pid,'active'))
-                    self.audit(company,'appointment',appt,'appointment.created','system:fixture',{'position':pid})
+                    self.db.execute('INSERT INTO positions VALUES (?,?,?,?)', (company, pid, role, manager))
+                    self.db.execute('INSERT INTO agents VALUES (?,?,?)', (company, agent, 'permanent'))
+                    self.db.execute(
+                        'INSERT INTO appointments VALUES (?,?,?,?,?)', (company, appt, agent, pid, 'active')
+                    )
+                    self.audit(company, 'appointment', appt, 'appointment.created', 'system:fixture', {'position': pid})
         except sqlite3.IntegrityError as e:
             raise DomainError('SCHEMA_CONSTRAINT') from e
-        return Actor(company,ceo_entries[0][3],ceo_entries[0][4])
+        return Actor(company, ceo_entries[0][3], ceo_entries[0][4])
 
     def require_actor(self, actor: Actor, company: str) -> None:
         if actor.company_id != company:
             raise DomainError('AUTH_TENANT_MISMATCH')
-        row = self.db.execute('SELECT 1 FROM appointments WHERE company_id=? AND agent_id=? AND id=? AND status=?',
-                              (company,actor.agent_id,actor.appointment_id,'active')).fetchone()
+        row = self.db.execute(
+            'SELECT 1 FROM appointments WHERE company_id=? AND agent_id=? AND id=? AND status=?',
+            (company, actor.agent_id, actor.appointment_id, 'active'),
+        ).fetchone()
         if row is None:
             raise DomainError('AUTH_INVALID_APPOINTMENT')
 
-    def receipt(self, company: str, key: str, command: str, digest: str):
-        old=self.db.execute('SELECT * FROM command_receipts WHERE company_id=? AND key=?',(company,key)).fetchone()
+    def receipt(self, company: str, key: str, command: str, digest: str) -> dict | None:
+        old = self.db.execute('SELECT * FROM command_receipts WHERE company_id=? AND key=?', (company, key)).fetchone()
         if old is None:
             return None
-        if old['command_type']!=command or old['digest']!=digest:
+        if old['command_type'] != command or old['digest'] != digest:
             raise DomainError('IDEMPOTENCY_CONFLICT')
         return json.loads(old['result'])
 
-    def save_receipt(self, company: str, key: str, command: str, digest: str, result: dict):
-        self.db.execute('INSERT INTO command_receipts VALUES (?,?,?,?,?)',
-                        (company,key,command,digest,canonical(result)))
+    def save_receipt(self, company: str, key: str, command: str, digest: str, result: dict) -> None:
+        self.db.execute(
+            'INSERT INTO command_receipts VALUES (?,?,?,?,?)', (company, key, command, digest, canonical(result))
+        )
 
-    def create_task(self, actor: Actor, task_id: str, objective: str,
-                    accountable: str, assigned: str | None, key: str,
-                    parent_id: str | None = None) -> dict:
-        if (not task_id or not isinstance(objective,str) or not objective.strip()
-                or not key):
+    def create_task(
+        self,
+        actor: Actor,
+        task_id: str,
+        objective: str,
+        accountable: str,
+        assigned: str | None,
+        key: str,
+        parent_id: str | None = None,
+    ) -> dict:
+        if not task_id or not isinstance(objective, str) or not objective.strip() or not key:
             raise DomainError('SCHEMA_REQUIRED_FIELD')
-        company=actor.company_id
-        data={'actor':actor.__dict__,'task':task_id,'objective':objective,
-              'accountable':accountable,'assigned':assigned,'parent':parent_id}
-        digest=hashlib.sha256(canonical(data).encode()).hexdigest()
+        company = actor.company_id
+        data = {
+            'actor': actor.__dict__,
+            'task': task_id,
+            'objective': objective,
+            'accountable': accountable,
+            'assigned': assigned,
+            'parent': parent_id,
+        }
+        digest = hashlib.sha256(canonical(data).encode()).hexdigest()
         with self.tx():
-            self.require_actor(actor,company)
-            cached=self.receipt(company,key,'CreateTask',digest)
+            self.require_actor(actor, company)
+            cached = self.receipt(company, key, 'CreateTask', digest)
             if cached is not None:
                 return cached
-            for appointment in (accountable,assigned):
-                if appointment is not None and self.db.execute(
-                    'SELECT 1 FROM appointments WHERE company_id=? AND id=? AND status=?',
-                    (company,appointment,'active')).fetchone() is None:
+            for appointment in (accountable, assigned):
+                if (
+                    appointment is not None
+                    and self.db.execute(
+                        'SELECT 1 FROM appointments WHERE company_id=? AND id=? AND status=?',
+                        (company, appointment, 'active'),
+                    ).fetchone()
+                    is None
+                ):
                     raise DomainError('AUTH_INVALID_TASK_APPOINTMENT')
             # Cross-appointment work must go through the future Delegation contract.
             if accountable != actor.appointment_id or assigned not in (None, actor.appointment_id):
                 raise DomainError('AUTH_DELEGATION_REQUIRED')
             if parent_id is not None:
-                if self.db.execute('SELECT 1 FROM tasks WHERE company_id=? AND id=?',
-                                   (company,parent_id)).fetchone() is None:
+                if (
+                    self.db.execute('SELECT 1 FROM tasks WHERE company_id=? AND id=?', (company, parent_id)).fetchone()
+                    is None
+                ):
                     raise DomainError('REFERENCE_PARENT_NOT_FOUND')
                 # Child tasks are created only after a scoped Delegation is accepted.
                 raise DomainError('AUTH_DELEGATION_REQUIRED')
@@ -309,61 +338,80 @@ class Store:
                     '''INSERT INTO tasks(company_id,id,parent_id,
                        accountable_appointment_id,assigned_appointment_id,objective)
                        VALUES (?,?,?,?,?,?)''',
-                    (company,task_id,parent_id,accountable,assigned,objective))
+                    (company, task_id, parent_id, accountable, assigned, objective),
+                )
             except sqlite3.IntegrityError as e:
                 raise DomainError('SCHEMA_CONSTRAINT') from e
-            result={'id':task_id,'company_id':company,'state':'draft','revision':1}
-            self.audit(company,'task',task_id,'task.created',f'{actor.agent_id}@{actor.appointment_id}',{'parent':parent_id})
-            self.save_receipt(company,key,'CreateTask',digest,result)
+            result = {'id': task_id, 'company_id': company, 'state': 'draft', 'revision': 1}
+            self.audit(
+                company,
+                'task',
+                task_id,
+                'task.created',
+                f'{actor.agent_id}@{actor.appointment_id}',
+                {'parent': parent_id},
+            )
+            self.save_receipt(company, key, 'CreateTask', digest, result)
             return result
 
-    def transition_task(self, actor: Actor, task_id: str, target: str,
-                        expected_revision: int, key: str) -> dict:
+    def transition_task(self, actor: Actor, task_id: str, target: str, expected_revision: int, key: str) -> dict:
         if not task_id or not key:
             raise DomainError('SCHEMA_REQUIRED_FIELD')
-        company=actor.company_id
-        data={'actor':actor.__dict__,'task':task_id,'target':target,'revision':expected_revision}
-        digest=hashlib.sha256(canonical(data).encode()).hexdigest()
+        company = actor.company_id
+        data = {'actor': actor.__dict__, 'task': task_id, 'target': target, 'revision': expected_revision}
+        digest = hashlib.sha256(canonical(data).encode()).hexdigest()
         with self.tx():
-            self.require_actor(actor,company)
-            cached=self.receipt(company,key,'TransitionTask',digest)
+            self.require_actor(actor, company)
+            cached = self.receipt(company, key, 'TransitionTask', digest)
             if cached is not None:
                 return cached
-            task=self.db.execute('SELECT * FROM tasks WHERE company_id=? AND id=?',
-                                 (company,task_id)).fetchone()
+            task = self.db.execute('SELECT * FROM tasks WHERE company_id=? AND id=?', (company, task_id)).fetchone()
             if task is None:
                 raise DomainError('REFERENCE_TASK_NOT_FOUND')
-            if task['accountable_appointment_id']!=actor.appointment_id:
+            if task['accountable_appointment_id'] != actor.appointment_id:
                 raise DomainError('AUTH_NOT_ACCOUNTABLE')
-            if task['revision']!=expected_revision:
+            if task['revision'] != expected_revision:
                 raise DomainError('STALE_REVISION')
             # Intentional PR-1 subset: never accept/close without report/review guards.
-            if (task['state'],target) not in {('draft','ready'),('ready','assigned'),
-                                             ('draft','cancelled'),('ready','cancelled')}:
+            if (task['state'], target) not in {
+                ('draft', 'ready'),
+                ('ready', 'assigned'),
+                ('draft', 'cancelled'),
+                ('ready', 'cancelled'),
+            }:
                 raise DomainError('STATE_TRANSITION_NOT_IMPLEMENTED_OR_FORBIDDEN')
-            if target=='assigned' and task['assigned_appointment_id'] is None:
+            if target == 'assigned' and task['assigned_appointment_id'] is None:
                 raise DomainError('STATE_ASSIGNMENT_REQUIRED')
-            cursor=self.db.execute(
+            cursor = self.db.execute(
                 'UPDATE tasks SET state=?,revision=revision+1 WHERE company_id=? AND id=? AND revision=?',
-                (target,company,task_id,expected_revision))
-            if cursor.rowcount!=1:
+                (target, company, task_id, expected_revision),
+            )
+            if cursor.rowcount != 1:
                 raise DomainError('STALE_REVISION')
-            result={'id':task_id,'company_id':company,'state':target,'revision':expected_revision+1}
-            self.audit(company,'task',task_id,'task.'+target,f'{actor.agent_id}@{actor.appointment_id}',
-                       {'from':task['state'],'to':target})
-            self.save_receipt(company,key,'TransitionTask',digest,result)
+            result = {'id': task_id, 'company_id': company, 'state': target, 'revision': expected_revision + 1}
+            self.audit(
+                company,
+                'task',
+                task_id,
+                'task.' + target,
+                f'{actor.agent_id}@{actor.appointment_id}',
+                {'from': task['state'], 'to': target},
+            )
+            self.save_receipt(company, key, 'TransitionTask', digest, result)
             return result
 
     def task(self, actor: Actor, task_id: str) -> dict:
-        self.require_actor(actor,actor.company_id)
-        row=self.db.execute('SELECT * FROM tasks WHERE company_id=? AND id=?',
-                            (actor.company_id,task_id)).fetchone()
+        self.require_actor(actor, actor.company_id)
+        row = self.db.execute('SELECT * FROM tasks WHERE company_id=? AND id=?', (actor.company_id, task_id)).fetchone()
         if row is None:
             raise DomainError('REFERENCE_TASK_NOT_FOUND')
         return dict(row)
 
     def events(self, actor: Actor) -> list[dict]:
-        self.require_actor(actor,actor.company_id)
-        return [dict(x) for x in self.db.execute(
-            'SELECT * FROM audit_events WHERE company_id=? ORDER BY event_id',
-            (actor.company_id,)).fetchall()]
+        self.require_actor(actor, actor.company_id)
+        return [
+            dict(x)
+            for x in self.db.execute(
+                'SELECT * FROM audit_events WHERE company_id=? ORDER BY event_id', (actor.company_id,)
+            ).fetchall()
+        ]

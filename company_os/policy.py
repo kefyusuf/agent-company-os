@@ -9,21 +9,22 @@ lease, credential, immutable attestation, or permission to perform an external
 side effect. An execution boundary must re-evaluate state and atomically reserve
 budget and consume applicable approvals before a side effect can be dispatched.
 """
+
 from __future__ import annotations
 
-from dataclasses import dataclass
-from datetime import datetime, timezone
-from enum import Enum
-from types import MappingProxyType
 import re
-from typing import Mapping
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from enum import StrEnum
+from types import MappingProxyType
 
 
 def _aware(value: object) -> bool:
     return isinstance(value, datetime) and value.tzinfo is not None and value.utcoffset() is not None
 
 
-class Decision(str, Enum):
+class Decision(StrEnum):
     PERMIT = 'PERMIT'
     DENY = 'DENY'
     APPROVAL_REQUIRED = 'APPROVAL_REQUIRED'
@@ -44,8 +45,7 @@ class PolicyRule:
     def __post_init__(self) -> None:
         if not self.action or not self.eligible_roles:
             raise ValueError('PolicyRule requires explicit action and roles')
-        for name in ('eligible_roles', 'required_capabilities', 'allowed_task_states',
-                     'allowed_company_states'):
+        for name in ('eligible_roles', 'required_capabilities', 'allowed_task_states', 'allowed_company_states'):
             value = getattr(self, name)
             if type(value) is not frozenset or any(type(item) is not str or not item for item in value):
                 raise ValueError('Rule collections must be immutable nonempty strings')
@@ -82,6 +82,7 @@ class PolicyBook:
 @dataclass(frozen=True)
 class ScopeGrant:
     """A single active appointment's bounded grant; no unions across positions."""
+
     company_id: str
     appointment_id: str
     task_id: str | None
@@ -94,6 +95,7 @@ class ScopeGrant:
 @dataclass(frozen=True)
 class PolicyContext:
     """Host-supplied snapshot; never deserialize this from a model's command."""
+
     company_id: str
     principal_company_id: str
     appointment_company_id: str
@@ -167,13 +169,16 @@ class PolicyEvaluator:
         if rule is None:
             return deny('POLICY_UNKNOWN_ACTION')
         if at is None:
-            at = datetime.now(timezone.utc)
+            at = datetime.now(UTC)
         if not _aware(at):
             return deny('POLICY_INVALID_TIME')
         # A server-supplied snapshot must identify the same tenant at every layer.
-        if (not context.company_id or context.principal_company_id != context.company_id or
-            context.appointment_company_id != context.company_id or
-            context.resource_company_id != context.company_id):
+        if (
+            not context.company_id
+            or context.principal_company_id != context.company_id
+            or context.appointment_company_id != context.company_id
+            or context.resource_company_id != context.company_id
+        ):
             return deny('AUTH_TENANT_MISMATCH')
         if not context.appointment_active or not context.appointment_id or not context.actor_agent_id:
             return deny('AUTH_INVALID_APPOINTMENT')
@@ -191,10 +196,15 @@ class PolicyEvaluator:
         elif context.task_id is not None:
             # Strict: do not accidentally authorize unrelated task context.
             return deny('AUTH_TASK_UNEXPECTED')
-        if (grant is None or grant.company_id != context.company_id or
-            grant.appointment_id != context.appointment_id or
-            grant.task_id != context.task_id or context.action not in grant.actions or
-            not context.resource_id or context.resource_id not in grant.resources):
+        if (
+            grant is None
+            or grant.company_id != context.company_id
+            or grant.appointment_id != context.appointment_id
+            or grant.task_id != context.task_id
+            or context.action not in grant.actions
+            or not context.resource_id
+            or context.resource_id not in grant.resources
+        ):
             return deny('AUTH_GRANT_SCOPE')
         if rule.risk_level == 'L3' and grant.expires_at is None:
             return deny('AUTH_GRANT_EXPIRY_REQUIRED')
@@ -203,28 +213,32 @@ class PolicyEvaluator:
                 return deny('POLICY_INVALID_TIME')
             if at >= grant.expires_at:
                 return deny('AUTH_GRANT_EXPIRED')
-        if (type(context.requested_cost_units) is not int or
-            type(context.remaining_budget_units) is not int or
-            context.requested_cost_units < 0 or context.remaining_budget_units < 0):
-            return deny('BUDGET_INVALID')
-        if grant.max_cost_units is not None and (
-            type(grant.max_cost_units) is not int or grant.max_cost_units < 0
+        if (
+            type(context.requested_cost_units) is not int
+            or type(context.remaining_budget_units) is not int
+            or context.requested_cost_units < 0
+            or context.remaining_budget_units < 0
         ):
             return deny('BUDGET_INVALID')
-        if (context.requested_cost_units > context.remaining_budget_units or
-            (grant.max_cost_units is not None and
-             context.requested_cost_units > grant.max_cost_units)):
+        if grant.max_cost_units is not None and (type(grant.max_cost_units) is not int or grant.max_cost_units < 0):
+            return deny('BUDGET_INVALID')
+        if context.requested_cost_units > context.remaining_budget_units or (
+            grant.max_cost_units is not None and context.requested_cost_units > grant.max_cost_units
+        ):
             return deny('BUDGET_EXCEEDED')
         if rule.independent_reviewer_required and (
-            not context.reviewed_author_agent_id or
-            context.actor_agent_id == context.reviewed_author_agent_id or
-            context.actor_agent_id in context.delegated_reviewer_agent_ids
+            not context.reviewed_author_agent_id
+            or context.actor_agent_id == context.reviewed_author_agent_id
+            or context.actor_agent_id in context.delegated_reviewer_agent_ids
         ):
             return deny('CONFLICT_INDEPENDENT_REVIEW')
         if rule.approval_required:
-            if (type(context.target_revision) is not int or context.target_revision < 1 or
-                type(context.payload_sha256) is not str or
-                re.fullmatch(r'sha256:[0-9a-f]{64}', context.payload_sha256) is None):
+            if (
+                type(context.target_revision) is not int
+                or context.target_revision < 1
+                or type(context.payload_sha256) is not str
+                or re.fullmatch(r'sha256:[0-9a-f]{64}', context.payload_sha256) is None
+            ):
                 return deny('SCHEMA_APPROVAL_INTENT_INVALID')
             if context.approval_replay:
                 # The trusted resolver verified a gateway receipt whose
@@ -236,19 +250,24 @@ class PolicyEvaluator:
             # All hard denials happen before an approval can have any effect.
             if approval is not None and approval.status in ('denied', 'revoked'):
                 return deny('AUTH_APPROVAL_REJECTED')
-            if (approval is not None and context.actor_agent_id
-                    and approval.approver_id == context.actor_agent_id):
+            if approval is not None and context.actor_agent_id and approval.approver_id == context.actor_agent_id:
                 return deny('CONFLICT_SELF_APPROVAL')
-            if (approval is None or approval.status != 'approved' or
-                approval.approver_kind != 'human' or not approval.approver_id or
-                approval.company_id != context.company_id or
-                approval.task_id != context.task_id or
-                approval.action != context.action or
-                approval.resource_id != context.resource_id or
-                approval.payload_sha256 != context.payload_sha256 or
-                approval.target_revision != context.target_revision or
-                approval.policy_version != self.book.version or
-                not _aware(approval.expires_at) or at >= approval.expires_at):
-                return PolicyOutcome(Decision.APPROVAL_REQUIRED,
-                                     'AUTH_EXACT_APPROVAL_REQUIRED', self.book.version, risk)
+            if (
+                approval is None
+                or approval.status != 'approved'
+                or approval.approver_kind != 'human'
+                or not approval.approver_id
+                or approval.company_id != context.company_id
+                or approval.task_id != context.task_id
+                or approval.action != context.action
+                or approval.resource_id != context.resource_id
+                or approval.payload_sha256 != context.payload_sha256
+                or approval.target_revision != context.target_revision
+                or approval.policy_version != self.book.version
+                or not _aware(approval.expires_at)
+                or at >= approval.expires_at
+            ):
+                return PolicyOutcome(
+                    Decision.APPROVAL_REQUIRED, 'AUTH_EXACT_APPROVAL_REQUIRED', self.book.version, risk
+                )
         return PolicyOutcome(Decision.PERMIT, 'POLICY_CONDITIONS_MET', self.book.version, risk)
