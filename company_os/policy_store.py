@@ -385,13 +385,15 @@ class SQLitePolicyResolver:
         task=self._task_for_action(actor.company_id,action,payload,
                                    replay=replay_receipt is not None)
         task_id=task['id'] if task is not None else None
-        if action == 'operation.dispatch':
-            # The grant must scope the exact external resource, e.g. external:publish.
-            resource_id = payload['target_resource']
-        elif action == 'operation.reissue':
-            # Reissue creates a NEW external attempt: the fresh authorization
-            # binds to the same exact-resource discipline as first dispatch.
-            resource_id = payload['target_resource']
+        if action in ('operation.dispatch', 'operation.reissue'):
+            # Bind both target_action and target_resource into the grant scope
+            # (e.g. external.publish@external:publish) so a grant for a low-risk
+            # resource cannot invoke an unrelated target_action (CWE-863).
+            target_action = payload['target_action']
+            target_resource = payload['target_resource']
+            if not target_action or not target_resource or '@' in target_action:
+                raise DomainError('SCHEMA_INVALID_PAYLOAD')
+            resource_id = f'{target_action}@{target_resource}'
         else:
             resource_id='task:'+task_id if task_id else 'company:'+actor.company_id
         if replay_receipt is not None and action == 'delegation.accept':

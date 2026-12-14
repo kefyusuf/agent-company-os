@@ -7,6 +7,8 @@
 <!-- Exact observed results — the honest-evidence ledger discipline. -->
 - [ ] `python -m unittest discover -s tests -q` — result: <!-- N/N OK -->
 - [ ] `python -m compileall -q company_os tests` — clean
+- [ ] `python -m ruff check company_os tests scripts` — clean
+- [ ] `python -m mypy` — clean
 - [ ] `scripts/verify.py` — PASS; inventory floor unchanged/raised: <!-- N -->
 - [ ] Coverage on `company_os`: <!-- N% total; no security-critical module below threshold -->
 

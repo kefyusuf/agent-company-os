@@ -17,6 +17,7 @@ from company_os.gateway import (CommandGateway, FixtureSessionHost, PolicyComman
 from company_os.operations import ExternalOperationManager, ScriptedExternalAdapter
 from company_os.policy_store import SQLitePolicyResolver
 from company_os.store import canonical
+from company_os.transport import ExternalHttpTransport
 
 
 class PolicyGatewayTests(unittest.TestCase):
@@ -621,7 +622,7 @@ class PolicyGatewayTests(unittest.TestCase):
         self.store.db.execute('INSERT INTO policy_budgets VALUES (?,?)',('C-A',10))
         self.set_rule('operation.dispatch',role='core.ceo@1',task_required=False,
                       states=[],capabilities=['cap.planning'],cost=2)
-        self.grant('G-EXT','APT-CEO',None,'operation.dispatch','external:demo')
+        self.grant('G-EXT','APT-CEO',None,'operation.dispatch','external.demo@external:demo')
         self.store.db.execute('UPDATE policy_grants SET max_cost_units=5 WHERE company_id=? AND id=?',
                               ('C-A','G-EXT'))
         command=self.cmd('operation.dispatch',
@@ -644,7 +645,7 @@ class PolicyGatewayTests(unittest.TestCase):
         self.store.db.execute('INSERT INTO policy_budgets VALUES (?,?)',('C-A',10))
         self.set_rule('operation.dispatch',role='core.ceo@1',task_required=False,
                       states=[],capabilities=['cap.planning'],cost=2)
-        self.grant('G-EXT','APT-CEO',None,'operation.dispatch','external:demo')
+        self.grant('G-EXT','APT-CEO',None,'operation.dispatch','external.demo@external:demo')
         self.store.db.execute('UPDATE policy_grants SET max_cost_units=5 WHERE company_id=? AND id=?',
                               ('C-A','G-EXT'))
         dispatch_cmd=self.cmd('operation.dispatch',
@@ -680,10 +681,10 @@ class PolicyGatewayTests(unittest.TestCase):
                       states=[],capabilities=['cap.planning'],cost=2)
         self.set_rule('operation.recover',role='core.ceo@1',task_required=False,
                       states=[],capabilities=['cap.planning'],cost=0)
-        self.grant('G-EXT2','APT-CEO',None,'operation.dispatch','external:demo')
+        self.grant('G-EXT2','APT-CEO',None,'operation.dispatch','external.demo@external:demo')
         self.grant('G-REC2','APT-CEO',None,'operation.reconcile','company:C-A')
         self.grant('G-DEC2','APT-CEO',None,'operation.decide','company:C-A')
-        self.grant('G-REI2','APT-CEO',None,'operation.reissue','external:demo')
+        self.grant('G-REI2','APT-CEO',None,'operation.reissue','external.demo@external:demo')
         self.grant('G-RCV2','APT-CEO',None,'operation.recover','company:C-A')
         self.store.db.execute('UPDATE policy_grants SET max_cost_units=5 WHERE company_id=?',
                               ('C-A',))
@@ -842,6 +843,94 @@ class PolicyGatewayTests(unittest.TestCase):
                 {'attempt_id':'ATT-NAN','target_action':'external.demo',
                  'target_resource':'external:demo','target_payload':bad_payload},key='op-nan')
             self.assert_denied('SCHEMA_INVALID_PAYLOAD',lambda c=bad_cmd:gateway.execute(self.ceo,c))
+    def test_operation_payload_rejects_crlf_and_empty_tokens(self):
+        adapter=ScriptedExternalAdapter()
+        gateway=self._decision_gateway(adapter)
+        for bad_id in ('', 'ATT\r\nX-Injected: 1', 'ATT 1'):
+            bad_cmd=self.cmd('operation.dispatch',
+                {'attempt_id':bad_id,'target_action':'external.demo',
+                 'target_resource':'external:demo','target_payload':{'x':1}},key='op-bad')
+            self.assert_denied('SCHEMA_INVALID_PAYLOAD',lambda c=bad_cmd:gateway.execute(self.ceo,c))
+        self.assertEqual(self.store.db.execute(
+            'SELECT count(*) FROM operation_attempts').fetchone()[0],0)
+
+    def test_pre_network_transport_denial_rolls_back_phase1_and_audits(self):
+        # An endpoint/credential denial must fail BEFORE Phase 1 commits so no
+        # attempt wedges in `authorized`, no budget locks, and denial is audited.
+        transport=ExternalHttpTransport(
+            endpoints={'external.demo':'https://provider.example.com/demo'},
+            allowed_origins={'provider.example.com'},
+            credential_resolver=lambda url: None)
+        gateway=self._decision_gateway(transport)
+        self.assert_denied('TRANSPORT_CREDENTIAL_UNAVAILABLE',
+            lambda:gateway.execute(self.ceo,self._dispatch_cmd('ATT-PRE','op-pre')))
+        self.assertEqual(self.store.db.execute(
+            'SELECT count(*) FROM operation_attempts').fetchone()[0],0)
+        self.assertEqual(self.store.db.execute(
+            'SELECT remaining_units FROM policy_budgets WHERE company_id=?',
+            ('C-A',)).fetchone()['remaining_units'],10)
+        denied=self.store.db.execute(
+            "SELECT count(*) FROM audit_events WHERE event_type='command.denied'").fetchone()[0]
+        self.assertGreaterEqual(denied,1)
+
+    def test_recover_allowed_when_company_paused(self):
+        adapter=ScriptedExternalAdapter()
+        adapter.script('external.demo','crash')
+        gateway=self._decision_gateway(adapter)
+        self.set_rule('operation.recover',role='core.ceo@1',task_required=False,
+                      states=[],capabilities=['cap.planning'],
+                      company_states=['active','paused'])
+        with self.assertRaises(RuntimeError):
+            gateway.execute(self.ceo,self._dispatch_cmd('ATT-RP','op-rp'))
+        evidence=adapter.status_for_transport('IDEM-ATT-RP')
+        adapter.script_status(evidence['adapter_ref'],'succeeded')
+        self.store.db.execute("UPDATE companies SET state='paused' WHERE id='C-A'")
+        recover_cmd=self.cmd('operation.recover',{'attempt_id':'ATT-RP'},key='rcv-p')
+        result=gateway.execute(self.ceo,recover_cmd)
+        self.assertEqual(result,{'attempt_id':'ATT-RP','state':'succeeded','recovered':True})
+    def test_dispatch_grant_bound_to_target_action_denies_confused_deputy(self):
+        adapter=ScriptedExternalAdapter()
+        adapter.script('external.privileged','succeeded')
+        gateway=self._decision_gateway(adapter)
+        # CEO only holds a grant for external.demo@external:demo; supplying a
+        # different target_action with the same target_resource must fail closed.
+        spoofed=self.cmd('operation.dispatch',
+            {'attempt_id':'ATT-CONFUSED','target_action':'external.privileged',
+             'target_resource':'external:demo','target_payload':{'x':1}},key='op-confused')
+        self.assert_denied('AUTH_GRANT_SCOPE',lambda:gateway.execute(self.ceo,spoofed))
+        self.assertEqual(adapter._history,[])
+        self.assertEqual(self.store.db.execute(
+            'SELECT count(*) FROM operation_attempts').fetchone()[0],0)
+
+    def test_dispatch_and_reissue_persist_target_action_and_distinguish_command(self):
+        adapter=ScriptedExternalAdapter()
+        adapter.script('external.demo','unknown')
+        adapter.script('external.demo','succeeded')
+        gateway=self._decision_gateway(adapter)
+        self._unresolved_via_gateway(gateway,adapter,'ATT-TA1','op-ta1','rec-ta1')
+        first=self.store.db.execute('''SELECT action,target_action,resource_id
+            FROM operation_attempts WHERE company_id='C-A' AND id='ATT-TA1' ''').fetchone()
+        self.assertEqual(first['action'],'operation.dispatch')
+        self.assertEqual(first['target_action'],'external.demo')
+        self.assertEqual(first['resource_id'],'external:demo')
+        decide_cmd=self.cmd('operation.decide',
+            {'attempt_id':'ATT-TA1','decision_id':'DEC-TA1','decision':'reissue',
+             'expires_at':(datetime.now(timezone.utc)+timedelta(hours=1)).isoformat()},
+            key='dec-ta1')
+        gateway.execute(self.ceo,decide_cmd)
+        reissue_cmd=self.cmd('operation.reissue',
+            {'attempt_id':'ATT-TA1','decision_id':'DEC-TA1','new_attempt_id':'ATT-TA2',
+             'target_action':'external.demo','target_resource':'external:demo',
+             'target_payload':{'x':1}},key='rei-ta1')
+        self.assertEqual(gateway.execute(self.ceo,reissue_cmd)['state'],'succeeded')
+        second=self.store.db.execute('''SELECT action,target_action,resource_id
+            FROM operation_attempts WHERE company_id='C-A' AND id='ATT-TA2' ''').fetchone()
+        self.assertEqual(second['action'],'operation.reissue')
+        self.assertEqual(second['target_action'],'external.demo')
+        self.assertEqual(second['resource_id'],'external:demo')
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.store.db.execute('''UPDATE operation_attempts SET target_action='other'
+                WHERE company_id='C-A' AND id='ATT-TA2' ''')
 
 if __name__ == '__main__':
     unittest.main()
