@@ -348,6 +348,101 @@ class WorkflowTests(unittest.TestCase):
         self.store.db.execute("UPDATE companies SET state='active' WHERE id='COMPANY-OTHER'")  # test fixture only
         self.denies('REFERENCE_TASK_NOT_FOUND',lambda:self.w.start_task(other,'CTO-TASK',1,'cross'))
 
+    def test_position_manager_cycles_rejected(self):
+        d=self.store.db
+        c='COMPANY-DEMO-001'
+        # 2-node cycle: CTO -> MANAGER while MANAGER already reports to CTO.
+        with self.assertRaises(sqlite3.IntegrityError):
+            d.execute("UPDATE positions SET manager_id='POS-MANAGER' WHERE company_id=? AND id='POS-CTO'",(c,))
+        # 3-node cycle: CTO -> BACKEND while BACKEND -> MANAGER -> CTO.
+        with self.assertRaises(sqlite3.IntegrityError):
+            d.execute("UPDATE positions SET manager_id='POS-BACKEND' WHERE company_id=? AND id='POS-CTO'",(c,))
+        self.assertEqual(d.execute("SELECT manager_id FROM positions WHERE company_id=? AND id='POS-CTO'",
+                                   (c,)).fetchone()['manager_id'],'POS-CEO')
+        # A valid, acyclic re-parenting stays allowed (INV-003-P).
+        d.execute("UPDATE positions SET manager_id='POS-CTO' WHERE company_id=? AND id='POS-BACKEND'",(c,))
+
+    def test_accept_task_denied_while_review_context_open(self):
+        self.delegate('CEO','CTO','ROOT','CTO-TASK')
+        self.evidence_report('CTO','CTO-TASK','R-CTO')
+        ceo=self.actors['CEO']
+        self.w.begin_review(ceo,'R-CTO',1,'begin-R-CTO')
+        self.w.review_report(ceo,'R-CTO',1,'REVIEW-R-CTO','accepted','ok','review-R-CTO')
+        # Simulate a stray open review context for the same task.
+        self.store.db.execute("INSERT INTO review_contexts VALUES(?,?,?,?,?)",
+                              ('COMPANY-DEMO-001','CTO-TASK','R-CTO',1,'APPOINT-CEO'))
+        revision=self.store.task(ceo,'CTO-TASK')['revision']
+        self.denies('STATE_REVIEW_OPEN',
+                    lambda:self.w.accept_task(ceo,'CTO-TASK',revision,'accept-open'))
+
+    def test_accept_task_requires_latest_report_accepted(self):
+        self.delegate('CEO','CTO','ROOT','CTO-TASK')
+        self.evidence_report('CTO','CTO-TASK','R-CTO')
+        ceo=self.actors['CEO']
+        self.w.begin_review(ceo,'R-CTO',1,'begin-R-CTO')
+        self.w.review_report(ceo,'R-CTO',1,'REVIEW-R-CTO','accepted','ok','review-R-CTO')
+        # A newer, never-reviewed report on the same task must block acceptance.
+        self.store.db.execute("INSERT INTO reports VALUES(?,?,?,?,?,?,?)",
+            ('COMPANY-DEMO-001','R-NEWER',1,'CTO-TASK','APPOINT-CTO','AGT-CTO','unreviewed'))
+        revision=self.store.task(ceo,'CTO-TASK')['revision']
+        self.denies('STATE_ACCEPTED_REPORT_REQUIRED',
+                    lambda:self.w.accept_task(ceo,'CTO-TASK',revision,'accept-stale'))
+
+    def test_cancel_review_releases_task_for_successor_and_denies_outsiders(self):
+        self.delegate('CEO','CTO','ROOT','CTO-TASK')
+        self.evidence_report('CTO','CTO-TASK','R-CTO')
+        ceo=self.actors['CEO']
+        self.w.begin_review(ceo,'R-CTO',1,'begin-R-CTO')
+        self.denies('AUTH_NOT_REVIEW_CANCELLER',
+                    lambda:self.w.cancel_review(self.actors['MANAGER'],'R-CTO',1,'cancel-bad'))
+        self.denies('CONFLICT_SAME_AGENT_IDENTITY',
+                    lambda:self.w.cancel_review(self.actors['CTO'],'R-CTO',1,'cancel-author'))
+        # The reviewer's appointment ends; a successor in the same position takes over.
+        d=self.store.db
+        d.execute("UPDATE appointments SET status='ended' WHERE company_id=? AND id='APPOINT-CEO'",
+                  ('COMPANY-DEMO-001',))
+        d.execute("INSERT INTO agents VALUES (?,?,?)",('COMPANY-DEMO-001','AGT-CEO2','permanent'))
+        d.execute("INSERT INTO appointments VALUES (?,?,?,?,?)",
+                  ('COMPANY-DEMO-001','APPOINT-CEO2','AGT-CEO2','POS-CEO','active'))
+        successor=Actor('COMPANY-DEMO-001','AGT-CEO2','APPOINT-CEO2')
+        result=self.w.cancel_review(successor,'R-CTO',1,'cancel-ok')
+        self.assertEqual(result['state'],'submitted')
+        self.assertEqual(self.store.task(successor,'CTO-TASK')['state'],'submitted')
+        self.assertIsNone(d.execute("SELECT 1 FROM review_contexts WHERE task_id='CTO-TASK'").fetchone())
+        self.denies('STATE_NO_OPEN_REVIEW',
+                    lambda:self.w.cancel_review(successor,'R-CTO',1,'cancel-again'))
+
+    def test_begin_review_and_review_report_enforce_expected_revision(self):
+        self.delegate('CEO','CTO','ROOT','CTO-TASK')
+        self.evidence_report('CTO','CTO-TASK','R-CTO')
+        ceo=self.actors['CEO']
+        revision=self.store.task(ceo,'CTO-TASK')['revision']
+        self.denies('STALE_REVISION',lambda:self.w.begin_review(
+            ceo,'R-CTO',1,'begin-stale',expected_revision=revision+5))
+        self.w.begin_review(ceo,'R-CTO',1,'begin-ok',expected_revision=revision)
+        self.denies('STALE_REVISION',lambda:self.w.review_report(
+            ceo,'R-CTO',1,'REVIEW-S','accepted','ok','review-stale',expected_revision=revision))
+        self.w.review_report(ceo,'R-CTO',1,'REVIEW-S','accepted','ok','review-ok',
+                             expected_revision=revision+1)
+        # _advance itself refuses to write over a changed revision (OCC rowcount).
+        stale=dict(self.store.db.execute(
+            "SELECT * FROM tasks WHERE company_id=? AND id='CTO-TASK'",
+            ('COMPANY-DEMO-001',)).fetchone())
+        stale['revision']=stale['revision']-1
+        self.denies('STALE_REVISION',
+                    lambda:self.w._advance(ceo,stale,'accepted','task.accepted'))
+
+    def test_bootstrap_requires_ceo_and_wraps_constraint_errors(self):
+        self.denies('ORG_CEO_REQUIRED',lambda:self.store.bootstrap('COMPANY-NOCEO',[
+            ('P1','software.cto@1','P0','A1','T1')]))
+        self.denies('SCHEMA_CONSTRAINT',lambda:self.store.bootstrap('COMPANY-DUP',[
+            ('P-CEO','core.ceo@1',None,'A1','T1'),
+            ('P-X','software.cto@1','P-CEO','A2','T1')]))
+
+    def test_create_task_rejects_non_string_objective(self):
+        self.denies('SCHEMA_REQUIRED_FIELD',lambda:self.store.create_task(
+            self.ceo,'T-BAD',None,'APPOINT-CEO','APPOINT-CEO','bad-objective'))  # type: ignore[arg-type]
+
 
 if __name__=='__main__':
     unittest.main()

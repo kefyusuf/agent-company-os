@@ -45,6 +45,23 @@ CREATE TABLE IF NOT EXISTS positions (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_one_ceo ON positions(company_id)
   WHERE role_ref='core.ceo@1';
+-- INV-003: the reporting hierarchy is acyclic. The CHECK above blocks self-loops;
+-- this trigger blocks every longer cycle (A->B->A, A->B->C->A, ...). UNION (not
+-- UNION ALL) keeps the walk finite even if legacy data already contains a loop.
+CREATE TRIGGER IF NOT EXISTS positions_no_cycle_update
+BEFORE UPDATE OF manager_id ON positions
+WHEN NEW.manager_id IS NOT NULL
+BEGIN
+  SELECT RAISE(ABORT,'ORG_HIERARCHY_CYCLE') WHERE EXISTS (
+    WITH RECURSIVE chain(id) AS (
+      SELECT NEW.manager_id
+      UNION
+      SELECT p.manager_id FROM positions p JOIN chain c
+        ON p.company_id=NEW.company_id AND p.id=c.id
+      WHERE p.manager_id IS NOT NULL
+    )
+    SELECT 1 FROM chain WHERE id=NEW.id);
+END;
 CREATE TABLE IF NOT EXISTS agents (
   company_id TEXT NOT NULL REFERENCES companies(id), id TEXT NOT NULL,
   kind TEXT NOT NULL CHECK(kind IN ('permanent','temporary')),
@@ -145,17 +162,26 @@ class Store:
             raise DomainError('BOOTSTRAP_DISABLED')
         if not positions:
             raise DomainError('ORG_CEO_REQUIRED')
-        with self.tx():
-            self.db.execute('INSERT INTO companies(id) VALUES (?)',(company,))
-            self.audit(company,'company',company,'company.provisioned','system:fixture',{})
-            for pid,role,manager,agent,appt in positions:
-                if (role=='core.ceo@1') != (manager is None):
-                    raise DomainError('ORG_INVALID_ROOT')
-                self.db.execute('INSERT INTO positions VALUES (?,?,?,?)',(company,pid,role,manager))
-                self.db.execute('INSERT INTO agents VALUES (?,?,?)',(company,agent,'permanent'))
-                self.db.execute('INSERT INTO appointments VALUES (?,?,?,?,?)',(company,appt,agent,pid,'active'))
-                self.audit(company,'appointment',appt,'appointment.created','system:fixture',{'position':pid})
-        return Actor(company,positions[0][3],positions[0][4])
+        for _pid, role, manager, _agent, _appt in positions:
+            if (role=='core.ceo@1') != (manager is None):
+                raise DomainError('ORG_INVALID_ROOT')
+        ceo_entries = [p for p in positions if p[1] == 'core.ceo@1']
+        if len(ceo_entries) != 1:
+            raise DomainError('ORG_CEO_REQUIRED')
+        try:
+            with self.tx():
+                self.db.execute('INSERT INTO companies(id) VALUES (?)',(company,))
+                self.audit(company,'company',company,'company.provisioned','system:fixture',{})
+                for pid,role,manager,agent,appt in positions:
+                    if (role=='core.ceo@1') != (manager is None):
+                        raise DomainError('ORG_INVALID_ROOT')
+                    self.db.execute('INSERT INTO positions VALUES (?,?,?,?)',(company,pid,role,manager))
+                    self.db.execute('INSERT INTO agents VALUES (?,?,?)',(company,agent,'permanent'))
+                    self.db.execute('INSERT INTO appointments VALUES (?,?,?,?,?)',(company,appt,agent,pid,'active'))
+                    self.audit(company,'appointment',appt,'appointment.created','system:fixture',{'position':pid})
+        except sqlite3.IntegrityError as e:
+            raise DomainError('SCHEMA_CONSTRAINT') from e
+        return Actor(company,ceo_entries[0][3],ceo_entries[0][4])
 
     def require_actor(self, actor: Actor, company: str) -> None:
         if actor.company_id != company:
@@ -180,7 +206,8 @@ class Store:
     def create_task(self, actor: Actor, task_id: str, objective: str,
                     accountable: str, assigned: str | None, key: str,
                     parent_id: str | None = None) -> dict:
-        if not task_id or not objective.strip() or not key:
+        if (not task_id or not isinstance(objective,str) or not objective.strip()
+                or not key):
             raise DomainError('SCHEMA_REQUIRED_FIELD')
         company=actor.company_id
         data={'actor':actor.__dict__,'task':task_id,'objective':objective,
@@ -244,8 +271,11 @@ class Store:
                 raise DomainError('STATE_TRANSITION_NOT_IMPLEMENTED_OR_FORBIDDEN')
             if target=='assigned' and task['assigned_appointment_id'] is None:
                 raise DomainError('STATE_ASSIGNMENT_REQUIRED')
-            self.db.execute('UPDATE tasks SET state=?,revision=revision+1 WHERE company_id=? AND id=? AND revision=?',
-                            (target,company,task_id,expected_revision))
+            cursor=self.db.execute(
+                'UPDATE tasks SET state=?,revision=revision+1 WHERE company_id=? AND id=? AND revision=?',
+                (target,company,task_id,expected_revision))
+            if cursor.rowcount!=1:
+                raise DomainError('STALE_REVISION')
             result={'id':task_id,'company_id':company,'state':target,'revision':expected_revision+1}
             self.audit(company,'task',task_id,'task.'+target,f'{actor.agent_id}@{actor.appointment_id}',
                        {'from':task['state'],'to':target})

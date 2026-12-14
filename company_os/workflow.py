@@ -155,8 +155,11 @@ class Workflows:
 
     def _advance(self, actor: Actor, task, state: str, event: str, metadata: dict | None = None):
         c=actor.company_id
-        self.s.db.execute('UPDATE tasks SET state=?,revision=revision+1 WHERE company_id=? AND id=?',
-                          (state,c,task['id']))
+        cursor=self.s.db.execute(
+            'UPDATE tasks SET state=?,revision=revision+1 WHERE company_id=? AND id=? AND revision=?',
+            (state,c,task['id'],task['revision']))
+        if cursor.rowcount!=1:
+            raise DomainError('STALE_REVISION')
         self.s.audit(c,'task',task['id'],event,f'{actor.agent_id}@{actor.appointment_id}',metadata or {})
         return {'id':task['id'],'state':state,'revision':task['revision']+1,'company_id':c}
 
@@ -186,7 +189,7 @@ class Workflows:
         payload={'parent':parent_task_id,'offer':offer_id,'child':child_task_id,
                  'target':target_appointment_id,'objective':objective,'revision':expected_revision}
         def act():
-            if not all([offer_id,child_task_id,objective.strip()]):
+            if not all([offer_id,child_task_id,isinstance(objective,str) and objective.strip()]):
                 raise DomainError('SCHEMA_REQUIRED_FIELD')
             parent=self._task(actor,parent_task_id)
             self._require_revision(parent,expected_revision)
@@ -208,8 +211,6 @@ class Workflows:
                 current=self._row('tasks',actor.company_id,current['parent_id'])
                 if current is None:
                     raise DomainError('REFERENCE_PARENT_NOT_FOUND')
-            if depth >= self.max_depth:
-                raise DomainError('POLICY_DELEGATION_DEPTH')
             if self._row('tasks',actor.company_id,child_task_id) is not None:
                 raise DomainError('CONFLICT_CHILD_TASK_EXISTS')
             try:
@@ -279,7 +280,8 @@ class Workflows:
             task=self._task(actor,task_id)
             if task['state']!='in_progress':
                 raise DomainError('STATE_EVIDENCE_NOT_ALLOWED')
-            if not evidence_id or not source_ref.strip() or re.fullmatch(r'[0-9a-f]{64}',content_sha256) is None:
+            if (not evidence_id or not isinstance(source_ref,str) or not source_ref.strip()
+                    or re.fullmatch(r'[0-9a-f]{64}',content_sha256) is None):
                 raise DomainError('SCHEMA_INVALID_EVIDENCE')
             try:
                 self.s.db.execute('''INSERT INTO evidence VALUES(?,?,?,?,?,?)''',
@@ -303,7 +305,8 @@ class Workflows:
             self._require_revision(task,expected_revision)
             if task['state']!='in_progress':
                 raise DomainError('STATE_REPORT_NOT_ALLOWED')
-            if not report_id or not content.strip() or not isinstance(version,int) or version<1:
+            if (not report_id or not isinstance(content,str) or not content.strip()
+                    or not isinstance(version,int) or version<1):
                 raise DomainError('SCHEMA_INVALID_REPORT')
             if not (evidence_ids or source_reports):
                 raise DomainError('STATE_REPORT_REQUIRES_SOURCES')
@@ -354,14 +357,19 @@ class Workflows:
             return {'id':report_id,'version':version,'task_id':task_id,'state':'submitted'}
         return self._command(actor,key,'SubmitReport',payload,act)
 
-    def begin_review(self, actor: Actor, report_id: str, version: int, key: str) -> dict:
+    def begin_review(self, actor: Actor, report_id: str, version: int, key: str,
+                     *, expected_revision: int | None = None) -> dict:
         payload={'report':report_id,'version':version}
+        if expected_revision is not None:
+            payload['expected_revision']=expected_revision
         def act():
             report=self.s.db.execute('''SELECT * FROM reports WHERE company_id=? AND id=? AND version=?''',
                 (actor.company_id,report_id,version)).fetchone()
             if report is None:
                 raise DomainError('REFERENCE_REPORT_NOT_FOUND')
             task=self._task(actor,report['task_id'],owner=False)
+            if expected_revision is not None:
+                self._require_revision(task,expected_revision)
             if task['state']!='submitted':
                 raise DomainError('STATE_REVIEW_NOT_ALLOWED')
             if task['parent_id'] is None:
@@ -371,17 +379,64 @@ class Workflows:
                 raise DomainError('AUTH_NOT_REPORT_REVIEWER')
             if report['author_agent_id']==actor.agent_id:
                 raise DomainError('CONFLICT_SAME_AGENT_IDENTITY')
-            self.s.db.execute('''INSERT INTO review_contexts VALUES(?,?,?,?,?)''',
-                              (actor.company_id,task['id'],report_id,version,actor.appointment_id))
+            try:
+                self.s.db.execute('''INSERT INTO review_contexts VALUES(?,?,?,?,?)''',
+                                  (actor.company_id,task['id'],report_id,version,actor.appointment_id))
+            except sqlite3.IntegrityError as e:
+                raise DomainError('CONFLICT_REVIEW_ALREADY_OPEN') from e
             return self._advance(actor,task,'under_review','task.review_started',
                                  {'report':report_id,'version':version})
         return self._command(actor,key,'BeginReview',payload,act)
 
-    def review_report(self, actor: Actor, report_id: str, version: int,
-                      review_id: str, decision: str, reason: str, key: str) -> dict:
-        payload={'report':report_id,'version':version,'review':review_id,'decision':decision,'reason':reason}
+    def cancel_review(self, actor: Actor, report_id: str, version: int, key: str) -> dict:
+        """Release an open review so a stuck `under_review` task can recover (FLOW-03).
+
+        Allowed for the reviewer who opened it, the parent task's accountable
+        appointment, or an active successor in the position of a reviewer whose
+        appointment has ended. The report author can never cancel (independence).
+        The task returns to `submitted`; no review decision is recorded.
+        """
+        payload={'report':report_id,'version':version}
         def act():
-            if decision not in ('accepted','changes_requested') or not reason.strip() or not review_id:
+            context=self.s.db.execute('''SELECT * FROM review_contexts
+                WHERE company_id=? AND report_id=? AND report_version=?''',
+                (actor.company_id,report_id,version)).fetchone()
+            if context is None:
+                raise DomainError('STATE_NO_OPEN_REVIEW')
+            task=self._task(actor,context['task_id'],owner=False)
+            if task['state']!='under_review':
+                raise DomainError('STATE_NO_OPEN_REVIEW')
+            report=self.s.db.execute('''SELECT author_agent_id FROM reports
+                WHERE company_id=? AND id=? AND version=?''',
+                (actor.company_id,report_id,version)).fetchone()
+            if report is not None and report['author_agent_id']==actor.agent_id:
+                raise DomainError('CONFLICT_SAME_AGENT_IDENTITY')
+            parent=self._row('tasks',actor.company_id,task['parent_id']) if task['parent_id'] else None
+            reviewer=self._row('appointments',actor.company_id,context['reviewer_appointment_id'])
+            mine=self._row('appointments',actor.company_id,actor.appointment_id)
+            allowed=(
+                actor.appointment_id==context['reviewer_appointment_id'] or
+                (parent is not None and
+                 actor.appointment_id==parent['accountable_appointment_id']) or
+                (reviewer is not None and reviewer['status']!='active' and
+                 mine is not None and mine['position_id']==reviewer['position_id']))
+            if not allowed:
+                raise DomainError('AUTH_NOT_REVIEW_CANCELLER')
+            self.s.db.execute('DELETE FROM review_contexts WHERE company_id=? AND task_id=?',
+                              (actor.company_id,task['id']))
+            return self._advance(actor,task,'submitted','task.review_cancelled',
+                                 {'report':report_id,'version':version})
+        return self._command(actor,key,'CancelReview',payload,act)
+
+    def review_report(self, actor: Actor, report_id: str, version: int,
+                      review_id: str, decision: str, reason: str, key: str,
+                      *, expected_revision: int | None = None) -> dict:
+        payload={'report':report_id,'version':version,'review':review_id,'decision':decision,'reason':reason}
+        if expected_revision is not None:
+            payload['expected_revision']=expected_revision
+        def act():
+            if (decision not in ('accepted','changes_requested') or not isinstance(reason,str)
+                    or not reason.strip() or not review_id):
                 raise DomainError('SCHEMA_INVALID_REVIEW')
             report=self.s.db.execute('''SELECT * FROM reports
                 WHERE company_id=? AND id=? AND version=?''',
@@ -389,6 +444,8 @@ class Workflows:
             if report is None:
                 raise DomainError('REFERENCE_REPORT_NOT_FOUND')
             task=self._task(actor,report['task_id'],owner=False)
+            if expected_revision is not None:
+                self._require_revision(task,expected_revision)
             if task['state']!='under_review':
                 raise DomainError('STATE_REVIEW_NOT_ALLOWED')
             if task['parent_id'] is None:
@@ -439,10 +496,17 @@ class Workflows:
                 (actor.company_id,task_id)).fetchone()
             if blocked:
                 raise DomainError('STATE_REQUIRED_CHILD_NOT_ACCEPTED')
+            open_review=self.s.db.execute('''SELECT 1 FROM review_contexts
+                WHERE company_id=? AND task_id=? LIMIT 1''',(actor.company_id,task_id)).fetchone()
+            if open_review:
+                raise DomainError('STATE_REVIEW_OPEN')
+            # The most recently submitted report is the one that must be accepted;
+            # an older accepted review can never carry a newer, unreviewed report.
             accepted=self.s.db.execute('''SELECT r.id,r.version FROM reports r JOIN reviews v
               ON r.company_id=v.company_id AND r.id=v.report_id AND r.version=v.report_version
-              WHERE r.company_id=? AND r.task_id=? AND v.decision='accepted'
-              ORDER BY r.version DESC LIMIT 1''',(actor.company_id,task_id)).fetchone()
+              WHERE v.decision='accepted' AND r.rowid=(
+                SELECT MAX(l.rowid) FROM reports l WHERE l.company_id=? AND l.task_id=?)
+              ''',(actor.company_id,task_id)).fetchone()
             if accepted is None:
                 raise DomainError('STATE_ACCEPTED_REPORT_REQUIRED')
             children=self.s.db.execute('SELECT id FROM tasks WHERE company_id=? AND parent_id=?',
