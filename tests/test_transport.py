@@ -9,10 +9,12 @@ never followed (SSRF disposition 2026-11-27), secrets and raw provider
 payloads never persist (G-T3/G-T7) and every outcome path audits (G-T9).
 """
 import json
+import os
 import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -20,8 +22,8 @@ from pathlib import Path
 from company_os.operations import ExternalOperationManager, ScriptedExternalAdapter
 from company_os.store import Store, Actor
 from company_os.policy_store import SQLitePolicyResolver
-from company_os.transport import (_PinnedHTTPConnection, ExternalAdapter,
-                                  ExternalHttpTransport)
+from company_os.transport import (_PinnedHTTPConnection, _PinnedHTTPSConnection,
+                                  ExternalAdapter, ExternalHttpTransport)
 
 NOW = datetime.now(timezone.utc)
 RAW_BODY_MARKER = 'RAW-PROVIDER-PAYLOAD-MARKER'
@@ -55,7 +57,7 @@ class FakeProviderHandler(BaseHTTPRequestHandler):
         if behavior == 'redirect':
             self.send_response(302)
             self.send_header('Location',
-                             'http://%s/redirect-target' % server.other_port)
+                             'http://127.0.0.1:%d/redirect-target' % server.other_port)
             self.end_headers()
             return
         if behavior in ('error400', 'error401', 'error403', 'error404'):
@@ -81,6 +83,24 @@ class FakeProviderHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         server = self.server
+        server.last_get_auth = self.headers.get('Authorization')
+        get_behavior = server.get_behaviors.get(self.path)
+        if get_behavior == 'non_dict':
+            body = b'["not-an-object"]'
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if get_behavior == 'oversized':
+            body = (b'{"outcome":"succeeded","pad":"' + (b'x' * 70000) + b'"}')
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         key = self.headers.get('X-Idempotency-Key')
         if key in server.settled:
             self._respond(200, {'outcome': server.settled[key]})
@@ -93,7 +113,8 @@ class FakeProviderHandler(BaseHTTPRequestHandler):
         body = json.dumps(payload).encode('utf-8')
         self.send_response(code)
         self.send_header('Content-Type', 'application/json')
-        self.send_header('X-Request-Id', 'REQ-%d' % self.server.post_count)
+        req_id = self.server.custom_request_id or ('REQ-%d' % self.server.post_count)
+        self.send_header('X-Request-Id', req_id)
         self.send_header('Content-Length', str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -104,19 +125,42 @@ class FakeProviderServer:
 
     def __init__(self):
         self.behaviors: dict[str, str] = {}
+        self.get_behaviors: dict[str, str] = {}
         self.records: dict[str, str] = {}
         self.settled: dict[str, str] = {}
-        self.other_port: int = 0
         self._server = ThreadingHTTPServer(('127.0.0.1', 0), FakeProviderHandler)
         self._server.behaviors = self.behaviors
+        self._server.get_behaviors = self.get_behaviors
         self._server.records = self.records
         self._server.settled = self.settled
         self._server.post_count = 0
-        self._server.other_port = self.other_port
+        self._server.other_port = 0
+        self._server.last_get_auth = None
+        self._server.custom_request_id = None
         self.port = self._server.server_address[1]
         self._thread = threading.Thread(target=self._server.serve_forever,
                                         daemon=True)
         self._thread.start()
+
+    @property
+    def other_port(self) -> int:
+        return self._server.other_port
+
+    @other_port.setter
+    def other_port(self, value: int) -> None:
+        self._server.other_port = value
+
+    @property
+    def last_get_auth(self) -> str | None:
+        return self._server.last_get_auth
+
+    @property
+    def custom_request_id(self) -> str | None:
+        return self._server.custom_request_id
+
+    @custom_request_id.setter
+    def custom_request_id(self, value: str | None) -> None:
+        self._server.custom_request_id = value
 
     @property
     def post_count(self) -> int:
@@ -311,6 +355,78 @@ class TransportContractTests(unittest.TestCase):
         evidence = fresh.status_for_transport(tkey)
         self.assertIsNotNone(evidence)
         self.assertEqual(evidence['outcome'], 'succeeded')
+    def test_ambient_proxy_env_ignored(self):
+        proxy = FakeProviderServer()
+        try:
+            proxy_url = 'http://127.0.0.1:%d' % proxy.port
+            with mock.patch.dict(os.environ, {'HTTP_PROXY': proxy_url, 'http_proxy': proxy_url}):
+                result = self.transport.dispatch({
+                    'action': 'external.publish', 'attempt_id': 'ATT-PROXY',
+                    'resource_id': 'external:publish', 'payload_digest': 'sha256:x',
+                    'transport_key': self.transport.transport_key('ATT-PROXY')})
+            self.assertEqual(result['outcome'], 'succeeded')
+            self.assertEqual(proxy.post_count, 0)
+            self.assertEqual(self.provider.post_count, 1)
+        finally:
+            proxy.stop()
+
+    def test_status_query_sends_bearer_auth_and_handles_non_dict_and_oversized_body(self):
+        self.provider.behaviors['/provider/publish'] = 'flaky'
+        first = self.transport.dispatch({
+            'action': 'external.publish', 'attempt_id': 'ATT-STAT',
+            'resource_id': 'external:publish', 'payload_digest': 'sha256:x',
+            'transport_key': self.transport.transport_key('ATT-STAT')})
+        self.assertEqual(first['outcome'], 'unknown')
+        settled = self.transport.status(first['adapter_ref'])
+        self.assertEqual(settled['outcome'], 'succeeded')
+        self.assertEqual(self.provider.last_get_auth, 'Bearer ' + SECRET)
+        self.provider.get_behaviors['/provider/publish'] = 'non_dict'
+        self.assertEqual(self.transport.status(first['adapter_ref'])['outcome'], 'unknown')
+        self.provider.get_behaviors['/provider/publish'] = 'oversized'
+        self.assertEqual(self.transport.status(first['adapter_ref'])['outcome'], 'unknown')
+
+    def test_userinfo_url_empty_credential_and_unsafe_request_id_handled(self):
+        bad_url = 'https://user:pass@provider.example.com/publish'
+        t_user = ExternalHttpTransport(
+            endpoints={'external.publish': bad_url},
+            allowed_origins={'user:pass@provider.example.com', 'provider.example.com'},
+            credential_resolver=lambda url: SECRET)
+        with self.assertRaises(ValueError) as caught:
+            t_user.dispatch({
+                'action': 'external.publish', 'attempt_id': 'ATT-U1',
+                'resource_id': 'external:publish', 'payload_digest': 'sha256:x',
+                'transport_key': t_user.transport_key('ATT-U1')})
+        self.assertEqual(str(caught.exception), 'TRANSPORT_ENDPOINT_NOT_ALLOWED')
+        for bad_cred in ('', '   ', 'tok\r\nX-Injected: 1'):
+            t_cred = ExternalHttpTransport(
+                endpoints={'external.publish': self.provider.url('publish')},
+                allowed_origins={'127.0.0.1:%d' % self.provider.port},
+                credential_resolver=lambda url, c=bad_cred: c)
+            with self.assertRaises(ValueError) as caught_cred:
+                t_cred.dispatch({
+                    'action': 'external.publish', 'attempt_id': 'ATT-C1',
+                    'resource_id': 'external:publish', 'payload_digest': 'sha256:x',
+                    'transport_key': t_cred.transport_key('ATT-C1')})
+            self.assertEqual(str(caught_cred.exception), 'TRANSPORT_CREDENTIAL_UNAVAILABLE')
+        self.provider.custom_request_id = 'bad id with spaces; DROP TABLE'
+        result = self.transport.dispatch({
+            'action': 'external.publish', 'attempt_id': 'ATT-RID',
+            'resource_id': 'external:publish', 'payload_digest': 'sha256:x',
+            'transport_key': self.transport.transport_key('ATT-RID')})
+        self.assertEqual(result['evidence_ref'], 'evidence:' + result['adapter_ref'])
+    def test_allowed_resources_denies_mismatched_resource_pre_network(self):
+        transport = ExternalHttpTransport(
+            endpoints={'external.publish': self.provider.url('publish')},
+            allowed_origins={'127.0.0.1:%d' % self.provider.port},
+            credential_resolver=lambda url: SECRET,
+            allowed_resources={'external.publish': {'external:publish'}})
+        with self.assertRaises(ValueError) as caught:
+            transport.dispatch({
+                'action': 'external.publish', 'attempt_id': 'ATT-1',
+                'resource_id': 'external:other', 'payload_digest': 'sha256:x',
+                'transport_key': transport.transport_key('ATT-1')})
+        self.assertEqual(str(caught.exception), 'TRANSPORT_RESOURCE_NOT_ALLOWED')
+        self.assertEqual(self.provider.post_count, 0)
 
 
 class TransportPinningContractTests(unittest.TestCase):
@@ -361,6 +477,25 @@ class TransportPinningContractTests(unittest.TestCase):
         with self.assertRaises(ValueError) as caught:
             transport._validated_address('https://provider.example.com/publish')
         self.assertEqual(str(caught.exception), 'TRANSPORT_DNS_DENIED')
+
+    def test_cgnat_and_ipv4_mapped_cgnat_denied(self):
+        for addr in ('100.64.0.1', '100.100.100.200', '::ffff:100.64.0.1'):
+            transport = self._transport([addr])
+            with self.assertRaises(ValueError, msg=addr) as caught:
+                transport._validated_address('https://provider.example.com/publish')
+            self.assertEqual(str(caught.exception), 'TRANSPORT_DNS_DENIED')
+
+    def test_pinned_https_connection_wraps_socket_with_original_hostname(self):
+        conn = _PinnedHTTPSConnection('provider.example.com', 443,
+                                      pinned_ip='93.184.216.34')
+        fake_sock = mock.MagicMock()
+        wrapped_sock = mock.MagicMock()
+        with mock.patch('socket.create_connection', return_value=fake_sock) as create_conn, \
+                mock.patch.object(conn._context, 'wrap_socket', return_value=wrapped_sock) as wrap:
+            conn.connect()
+        create_conn.assert_called_once_with(('93.184.216.34', 443), conn.timeout)
+        wrap.assert_called_once_with(fake_sock, server_hostname='provider.example.com')
+        self.assertIs(conn.sock, wrapped_sock)
 
     def test_mixed_resolution_denied_fail_closed(self):
         transport = self._transport(['93.184.216.34', '10.0.0.5'])
@@ -417,7 +552,7 @@ class TransportLedgerContractTests(unittest.TestCase):
         d.execute('INSERT INTO company_policy_rules VALUES (?,?,?,?,?)',
                   ('C', 'pol@1', 'operation.dispatch', json.dumps(rule), 3))
         d.execute('INSERT INTO policy_grants VALUES (?,?,?,?,?,?,?,?,?)',
-                  ('C', 'G-EXT', 'APT', None, 'operation.dispatch', 'external:publish',
+                  ('C', 'G-EXT', 'APT', None, 'operation.dispatch', 'external.publish@external:publish',
                    (NOW + timedelta(hours=1)).isoformat(), 5, 1))
         d.execute('INSERT INTO policy_budgets VALUES (?,?)', ('C', 10))
         self.provider = FakeProviderServer()

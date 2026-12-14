@@ -1,6 +1,6 @@
 # Project Status & Repository Handoff
 
-**Verified snapshot:** 2026-11-21  
+**Verified snapshot:** 2026-11-28  
 **Repository:** https://github.com/kefyusuf/agent-company-os  
 **Default branch:** `main`  
 **Status vocabulary:** Designed ≠ Implemented ≠ Locally tested ≠ CI-verified ≠ Production-ready.
@@ -9,7 +9,7 @@
 
 The project began with design sessions before this repository was created. M1–M4 historical decisions were **reconstructed and labeled as design records**; they are not verbatim original artifacts. The authoritative M4.3 contract candidate is version `0.1.0-rc1`.
 
-**Foundational PRs #1–#4, M5.3-A PR #6, M5.3-B1 PR #7, M5.3-B2 PR #9, M5.3-C PRs #14–#17, M5.4 design PR #19 and M5.4 D-PR1 PR #20 have merged into `main`:**
+**Foundational PRs #1–#4, M5.3-A/B/C PRs #6/#7/#9/#14–#17, M5.4 PRs #19/#20/#23/#27 and M5.5 PRs #29/#35–#44 have merged into `main`:**
 
 | PR | Merged scope | Final status |
 | --- | --- | --- |
@@ -31,7 +31,7 @@ The project began with design sessions before this repository was created. M1–
 | [#39](https://github.com/kefyusuf/agent-company-os/pull/39) | M5.5 T-PR2: hardened transport seam + localhost contract harness | **Merged**; 277/277 tests, CI-verified on the PR |
 | [#43](https://github.com/kefyusuf/agent-company-os/pull/43) | M5.5 T-PR3b: resolve-and-validate IP-pinning + G-T8/G-T10 evidence | **Merged**; 285/285 tests, CI-verified on the PR |
 
-The earlier claim that only a README is on `main` is **obsolete**. The file tree now includes `company_os/store.py`, `company_os/workflow.py`, `tests/`, `docs/` and `contracts/`.
+The earlier claim that only a README is on `main` is **obsolete**. The file tree now includes `company_os/` (`store.py`, `workflow.py`, `gateway.py`, `policy.py`, `policy_store.py`, `operations.py`, `transport.py`, `fixtures.py`), `tests/`, `scripts/verify.py`, `docs/`, `contracts/`, `pyproject.toml`, `CHANGELOG.md` and `SECURITY.md`.
 
 ## Milestone ledger
 
@@ -114,7 +114,7 @@ The M4.3 YAML was successfully parsed and contains 20 invariant definitions, 14 
 9. [M5.3-B2 trusted SQLite snapshot binding](implementation/m5.3-b2-sqlite-policy-gateway.md) — PR #9, merged
 10. [M5.3-C trusted host, approvals, budget and lineage](implementation/m5.3-c-trusted-host.md) — PRs #14–#17, merged
 11. [M5.4 external operation boundary](implementation/m5.4-external-operation-boundary.md) — PR #19 design merged; D-PR1 (PR #20), D-PR2 (PR #23) and D-PR3 (PR #27) merged; boundary fixture-complete
-12. [M5.5 real transport review](implementation/m5.5-transport-review.md) — pre-provider gate: threat-model delta, G-T1–G-T10 checklist, owner-approved decisions (2026-11-20); implementation not started
+12. [M5.5 real transport review](implementation/m5.5-transport-review.md) — pre-provider gate: threat-model delta, G-T1–G-T10 checklist, owner-approved decisions (2026-11-20); implemented and merged via T-PR1/T-PR2/T-PR3b (PRs #36/#39/#43)
 13. [M5.5 T-PR1 two-phase dispatch + recovery](implementation/m5.5-t-pr1-two-phase-dispatch.md) — commit-then-dispatch shape, `operation.recover`, state-machine extension; four owner-approved decisions (2026-11-21); implemented and merged (2026-11-27)
 14. [M5.5 T-PR2 transport seam + contract harness](implementation/m5.5-t-pr2-transport-seam.md) — typed `ExternalAdapter` protocol, `ExternalHttpTransport` (allowlist/TLS/credential/idempotency/failure-mapping), localhost fake-provider harness; four owner-approved decisions (2026-11-27); implemented and merged (2026-11-27)
 15. [M5.5 T-PR3 provider selection + recorded GO](implementation/m5.5-t-pr3-provider-go.md) — provider candidates (read-only family), revocable GO mechanism, G-T8 budget-settlement note, G-T10 review plan, DNS-rebinding/IP-pinning design; four decisions owner-approved (2026-11-28); T-PR3b implemented and merged (2026-11-28) — **M5.5 complete: all ten gates evidenced; no GO recorded yet**
@@ -129,24 +129,21 @@ The M4.3 YAML was successfully parsed and contains 20 invariant definitions, 14 
 
 **M5.3-B2 follow-up:** [Issue #10 — idempotent replay and live policy revocation](https://github.com/kefyusuf/agent-company-os/issues/10) has a **source fix and regression tests** in PR #9. The replay fix, the full checkout suite (**193/193**, 2026-11-14) and an independent code review are complete; production-authentication NO-GO statements are unchanged.
 
-## Offline verification gate — current B2 branch
+## Offline verification gate (`main`)
 
-`scripts/verify.py` now records test and syntax verification evidence without CI minutes:
+`scripts/verify.py` records complete checkout test and syntax verification evidence without CI minutes:
 
 ```sh
-git fetch origin
-git switch --detach origin/feat/m5.3-b2-sqlite-policy-gateway
-python3 scripts/verify.py --output .local/verification.json
+python -m unittest discover -s tests -q
+python -m compileall -q company_os tests
+python -m ruff check company_os tests scripts
+python -m mypy
+python scripts/verify.py --output .local/verification.json
 ```
 
-**Current evidence (2026-11-14):** A real full checkout at PR head `2aa569a` (plus the docs-PR #11 merge `80478f1`) passed **193/193 tests**, `compileall`, and `scripts/verify.py` with an exact 193/193 inventory match. **PR #9 merge and Issue #10 closure may proceed on this evidence; production/conformance claims are unchanged.**
+`scripts/verify.py` enforces the full 7-module test inventory and monotonic test floor (currently **285 tests** as of M5.5 T-PR3b / PR #43, 2026-11-28).
 
-**2026-11-08 merge update:** PR #7 merged after independent exact Git blob verification and 49/49 policy unit tests. PR #9 was retargeted to `main`; a new guard blocks adopting legacy, un-attested domain receipts as policy-approved gateway commands, with a regression case. **This PR #9 patch and all of its B2 tests are still unverified as one checkout.**
+### Historical note: M5.3-B2 verification archive (2026-11-08 to 2026-11-14)
 
-## 2026-11-08 integrity review
-
-PR #9 adds append-only SQLite UPDATE/DELETE restrictions for issued policy versions and successful gateway receipts, plus two new regression tests. A local SQLite 3.46.1 focused smoke test passed **five** immutable/revocation checks. A separate two-connection `BEGIN IMMEDIATE` smoke test passed **two** writer-serialization observations. **These are not full gateway tests.**
-
-The six actual `tests/test_*.py` GitHub files contain **193 declared test methods** (17 + 29 + 25 + 49 + 34 + 39). The offline `scripts/verify.py` now requires all six files, at least 193 declarations, and an exact discovered-count match; this prevents a partial one-test checkout from being marked successful. The full 193-case branch suite was executed on 2026-11-14: **193/193 PASS**; the latest regression tests are verified in the same run.
-
-**PR #9 verification gate satisfied 2026-11-14 (193/193 + verifier PASS + independent review).** No M5.3-C or real external effects.
+- **2026-11-08 integrity review:** PR #9 added append-only SQLite UPDATE/DELETE restrictions for issued policy versions and successful gateway receipts, plus two regression tests. Focused SQLite 3.46.1 smoke tests passed five immutable/revocation checks and two `BEGIN IMMEDIATE` writer-serialization observations.
+- **2026-11-14 merge gate:** Full checkout at PR #9 head `2aa569a` (plus docs PR #11 `80478f1`) passed **193/193 tests**, `compileall`, and `scripts/verify.py` (exact 193/193 inventory match). PR #9 merged and Issue #10 was closed; the temporary branch `feat/m5.3-b2-sqlite-policy-gateway` was removed during the 2026-11-21 merged-branch cleanup.

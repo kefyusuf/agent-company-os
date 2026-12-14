@@ -412,7 +412,7 @@ class ExternalOperationTests(unittest.TestCase):
         d.execute('INSERT INTO company_policy_rules VALUES (?,?,?,?,?)',
                   ('C','pol@1','operation.dispatch',json.dumps(self.rule),3))
         d.execute('INSERT INTO policy_grants VALUES (?,?,?,?,?,?,?,?,?)',
-                  ('C','G-EXT','APT',None,'operation.dispatch','external:publish',
+                  ('C','G-EXT','APT',None,'operation.dispatch','external.publish@external:publish',
                    (NOW+timedelta(hours=1)).isoformat(),5,1))
         d.execute('INSERT INTO policy_budgets VALUES (?,?)',('C',10))
         self.adapter=ScriptedExternalAdapter()
@@ -537,18 +537,18 @@ class ExternalOperationTests(unittest.TestCase):
         rule={**self.rule,'approval_required':True,'risk_level':'L3'}
         self.set_rule(rule)
         self.s.db.execute('INSERT INTO policy_grants VALUES (?,?,?,?,?,?,?,?,?)',
-                          ('C','G-APR','APT',None,'operation.dispatch','external:approval',
+                          ('C','G-APR','APT',None,'operation.dispatch','external.publish@external:approval',
                            (NOW+timedelta(hours=1)).isoformat(),5,1))
         approval_payload={'attempt_id':'ATT-APR','target_action':'external.publish',
                           'target_resource':'external:approval','target_payload':{'n':1}}
         intent='sha256:'+hashlib.sha256(canonical({
             'company_id':'C','action':'operation.dispatch','task_id':None,
-            'resource':'external:approval','payload':approval_payload}).encode('utf-8')).hexdigest()
+            'resource':'external.publish@external:approval','payload':approval_payload}).encode('utf-8')).hexdigest()
         self.s.db.execute('''INSERT INTO policy_approvals (company_id,id,task_id,action,
              resource_id,payload_sha256,target_revision,policy_version,expires_at,
              status,approver_kind,approver_id,consumed_by_receipt)
              VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)''',
-            ('C','APR',None,'operation.dispatch','external:approval',intent,1,'pol@1',
+            ('C','APR',None,'operation.dispatch','external.publish@external:approval',intent,1,'pol@1',
              (NOW+timedelta(minutes=5)).isoformat(),'approved','human','OWNER',None))
         self.adapter.script('external.publish','succeeded')
         with self.s.tx():
@@ -648,12 +648,12 @@ class ReconciliationDecisionTests(unittest.TestCase):
                             ('operation.decide',0),('operation.reissue',3)):
             d.execute('INSERT INTO company_policy_rules VALUES (?,?,?,?,?)',
                       ('C','pol@1',action,json.dumps({**base,'action':action}),cost))
-        for gid,action,resource in (('G-EXT','operation.dispatch','external:publish'),
-                                    ('G-EXT-B','operation.dispatch','other'),
+        for gid,action,resource in (('G-EXT','operation.dispatch','external.publish@external:publish'),
+                                    ('G-EXT-B','operation.dispatch','external.publish@other'),
                                     ('G-REC','operation.reconcile','company:C'),
                                     ('G-DEC','operation.decide','company:C'),
-                                    ('G-REI','operation.reissue','external:publish'),
-                                    ('G-REI-B','operation.reissue','other')):
+                                    ('G-REI','operation.reissue','external.publish@external:publish'),
+                                    ('G-REI-B','operation.reissue','external.publish@other')):
             d.execute('INSERT INTO policy_grants VALUES (?,?,?,?,?,?,?,?,?)',
                       ('C',gid,'APT',None,action,resource,
                        (NOW+timedelta(hours=1)).isoformat(),5,1))
@@ -983,10 +983,10 @@ class TwoPhaseRecoveryTests(unittest.TestCase):
                             ('operation.recover',0)):
             d.execute('INSERT INTO company_policy_rules VALUES (?,?,?,?,?)',
                       ('C','pol@1',action,json.dumps({**base,'action':action}),cost))
-        for gid,action,resource in (('G-EXT','operation.dispatch','external:publish'),
+        for gid,action,resource in (('G-EXT','operation.dispatch','external.publish@external:publish'),
                                     ('G-REC','operation.reconcile','company:C'),
                                     ('G-DEC','operation.decide','company:C'),
-                                    ('G-REI','operation.reissue','external:publish'),
+                                    ('G-REI','operation.reissue','external.publish@external:publish'),
                                     ('G-RCV','operation.recover','company:C')):
             d.execute('INSERT INTO policy_grants VALUES (?,?,?,?,?,?,?,?,?)',
                       ('C',gid,'APT',None,action,resource,
@@ -1204,7 +1204,7 @@ class TwoPhaseRecoveryTests(unittest.TestCase):
             d.execute('INSERT INTO company_policy_rules VALUES (?,?,?,?,?)',
                       ('C','pol@2',row['action'],row['rule_json'],row['fixed_cost_units']))
         d.execute('INSERT INTO policy_grants VALUES (?,?,?,?,?,?,?,?,?)',
-                  ('C','G-REI-V2','APT',None,'operation.reissue','external:publish',
+                  ('C','G-REI-V2','APT',None,'operation.reissue','external.publish@external:publish',
                    (NOW+timedelta(hours=1)).isoformat(),5,1))
         reissue_payload={'attempt_id':'ATT-1','decision_id':'DEC-V1',
                          'new_attempt_id':'ATT-2','target_action':'external.publish',

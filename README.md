@@ -20,15 +20,34 @@ The initial M1–M4 design work was developed in conversation and is now **recon
 - [M4.3 canonical contract candidate](docs/architecture/m4.3-contract-freeze.md)
 - [M4.4 minimum implementation slice](docs/implementation/m4.4-vertical-slice.md)
 
-**PRs #1–#4, #6, #7, #9 and #11–#17 are merged into `main`.** The project remains a local deterministic fixture with an in-process authorization boundary; agent runtime, external side effects and evidence verification remain out of scope. See [project status](docs/PROJECT_STATUS.md) and [PR history](https://github.com/kefyusuf/agent-company-os/pulls?q=is%3Apr+is%3Amerged).
+The project remains a local deterministic fixture with an in-process authorization boundary; real agent runtimes, external side effects and evidence verification remain out of scope. For the exact merged PR list, verification evidence and remaining gaps, see [docs/PROJECT_STATUS.md](docs/PROJECT_STATUS.md) and [PR history](https://github.com/kefyusuf/agent-company-os/pulls?q=is%3Apr+is%3Amerged).
 
 ## Source of truth
 
 - `contracts/core-rc1.yaml` — machine-readable *candidate* contract manifest.
 - `docs/architecture/m4.3-contract-freeze.md` — architecture decisions, invariants, conformance matrix.
 - `docs/implementation/m4.4-vertical-slice.md` — first implementation slice and acceptance gates.
+- `docs/PROJECT_STATUS.md` — single authoritative milestone and verification ledger.
 
-The architecture and the M5.1/M5.2/M5.3-A/B1/B2 fixture code are now merged into `main` (PRs #1–#3, #6, #7, #9). For exact proof and omissions, see [project status](docs/PROJECT_STATUS.md).
+## Local development and verification
+
+The runtime (`company_os/`) uses **only the Python 3.13+ standard library** (no third-party runtime dependencies). CI enforces the following checks on every push and pull request (see `.github/workflows/ci.yml` and [CONTRIBUTING.md](CONTRIBUTING.md)):
+
+```sh
+# 1. Install pinned dev/CI tooling (optional for unit tests / verify.py)
+python -m pip install ruff==0.17.5 coverage==7.17.3 mypy==2.4.1
+
+# 2. Syntax, lint and type checks
+python -m compileall -q company_os tests
+python -m ruff check company_os tests scripts
+python -m mypy
+
+# 3. Full deterministic test suite, coverage (>=85%) and offline verifier
+python -m unittest discover -s tests -q
+coverage run --source=company_os -m unittest discover -s tests -q
+coverage report --fail-under=85
+python scripts/verify.py --output .local/verification.json
+```
 
 ## Intended first vertical slice
 
@@ -45,4 +64,4 @@ An agent's **identity and work history are durable**; individual model/tool exec
 
 **Project stage:** M5.2 workflow, M5.3-A command gateway, M5.3-B1 policy evaluator, M5.3-B2 SQLite policy gateway, M5.3-C (trusted host attestation, one-time approvals, budget reservation, review lineage), M5.4 D-PR1 (OperationAttempt ledger + scripted adapter seam), D-PR2 (reconciliation command for unknown attempts), D-PR3 (human reconciliation decisions, reissue-as-new-attempt, pause guards), M5.5 T-PR1 (two-phase commit-then-dispatch + recovery command), T-PR2 (hardened HTTP transport seam + localhost contract harness) and T-PR3b (resolve-and-validate IP-pinning; all ten pre-provider gates evidenced) are merged. The suite reports 285 passing tests with the offline verifier floor at 285 (2026-11-28); **GitHub Actions CI enforces the suite, lint, type check, coverage and the offline verifier on every push and pull request**. The `Actor` type is caller asserted and must not be exposed to untrusted clients.
 
-[Next: M5.5 real transport review — pre-provider gate drafted with owner-approved decisions; external side effects remain NO-GO until every gate has evidence AND an explicit owner GO](docs/implementation/m5.5-transport-review.md)
+[Next: M5.5 T-PR3c — owner-recorded live-smoke GO (all ten pre-provider gates evidenced; external side effects remain NO-GO until audit blockers are resolved and an explicit owner GO is recorded)](docs/implementation/m5.5-t-pr3-provider-go.md)
