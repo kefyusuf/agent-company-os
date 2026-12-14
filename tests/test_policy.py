@@ -240,5 +240,10 @@ class PolicyContractTests(unittest.TestCase):
             PolicyRule('task.start',frozenset({'software.engineer@1'}),
                        allowed_company_states=frozenset({'archived'}))
 
+    def test_self_approval_denied_even_with_human_kind(self):
+        out=self.deploy(self.approval(approver_id='AGT-1'),actor_agent_id='AGT-1')
+        self.assertEqual((out.decision,out.reason),
+                         (Decision.DENY,'CONFLICT_SELF_APPROVAL'))
+
 if __name__=='__main__':
     unittest.main()

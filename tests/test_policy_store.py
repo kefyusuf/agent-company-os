@@ -1162,5 +1162,114 @@ class TwoPhaseRecoveryTests(unittest.TestCase):
         consumed=self.s.db.execute("SELECT consumed_by_attempt_id FROM operation_reconciliations WHERE id='DEC-1'").fetchone()['consumed_by_attempt_id']
         self.assertEqual(consumed,'ATT-2')
 
+    def test_unauthorized_actor_denied_before_budget_oracle(self):
+        # Remove grant AND delete budget row: unauthorized actor must receive
+        # AUTH_GRANT_SCOPE, never BUDGET_NO_ROW or BUDGET_EXCEEDED.
+        self.s.db.execute("UPDATE policy_grants SET active=0 WHERE company_id='C' AND id='G-EXT'")
+        self.s.db.execute("DELETE FROM policy_budgets WHERE company_id='C'")
+        with self.s.tx():
+            with self.assertRaises(DomainError) as caught:
+                self.r.enforce(self.actor,'operation.dispatch',self.payload)
+        self.assertEqual(caught.exception.code,'AUTH_GRANT_SCOPE')
+
+    def test_expired_approval_does_not_cause_ambiguity_with_fresh_approval(self):
+        rule={'action':'operation.dispatch','eligible_roles':['role.engineer@1'],
+              'required_capabilities':['cap.dispatch'],'allowed_task_states':[],
+              'allowed_company_states':['active'],'task_required':False,
+              'approval_required':True,'risk_level':'L3'}
+        self.s.db.execute('''UPDATE company_policy_rules SET rule_json=?
+            WHERE company_id='C' AND version='pol@1' AND action='operation.dispatch' ''',
+            (json.dumps(rule),))
+        intent='sha256:'+hashlib.sha256(canonical({
+            'company_id':'C','action':'operation.dispatch','task_id':None,
+            'resource':'external:publish','payload':self.payload}).encode('utf-8')).hexdigest()
+        # Insert an expired approval alongside a fresh approved row for the same intent.
+        self.s.db.execute('''INSERT INTO policy_approvals (company_id,id,task_id,action,
+            resource_id,payload_sha256,target_revision,policy_version,expires_at,
+            status,approver_kind,approver_id,consumed_by_receipt)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+            ('C','APR-OLD',None,'operation.dispatch','external:publish',intent,1,'pol@1',
+             (NOW-timedelta(minutes=10)).isoformat(),'expired','human','OWNER',None))
+        self.s.db.execute('''INSERT INTO policy_approvals (company_id,id,task_id,action,
+            resource_id,payload_sha256,target_revision,policy_version,expires_at,
+            status,approver_kind,approver_id,consumed_by_receipt)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+            ('C','APR-NEW',None,'operation.dispatch','external:publish',intent,1,'pol@1',
+             (NOW+timedelta(minutes=10)).isoformat(),'approved','human','OWNER',None))
+        with self.s.tx():
+            info=self.r.enforce(self.actor,'operation.dispatch',self.payload)
+        self.assertEqual(info['approval_id'],'APR-NEW')
+        # Adding a denied row must still fail closed (AUTH_APPROVAL_REJECTED).
+        self.s.db.execute('''INSERT INTO policy_approvals (company_id,id,task_id,action,
+            resource_id,payload_sha256,target_revision,policy_version,expires_at,
+            status,approver_kind,approver_id,consumed_by_receipt)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+            ('C','APR-DENY',None,'operation.dispatch','external:publish',intent,1,'pol@1',
+             (NOW+timedelta(minutes=10)).isoformat(),'denied','human','OWNER',None))
+        with self.s.tx():
+            with self.assertRaises(DomainError) as caught:
+                self.r.enforce(self.actor,'operation.dispatch',self.payload)
+        self.assertEqual(caught.exception.code,'AUTH_APPROVAL_REJECTED')
+
+    def test_record_report_lineage_includes_evidence_and_source_contributors_and_guards_cycles(self):
+        from company_os.workflow import Workflows
+        w=Workflows(self.s)
+        d=self.s.db
+        d.execute('INSERT INTO positions VALUES (?,?,?,?)',('C','P-EVID','role.qa@1','P'))
+        d.execute('INSERT INTO agents VALUES (?,?,?)',('C','AGT-EVID','permanent'))
+        d.execute('INSERT INTO appointments VALUES (?,?,?,?,?)',('C','APT-EVID','AGT-EVID','P-EVID','active'))
+        d.execute('INSERT INTO positions VALUES (?,?,?,?)',('C','P-SRC','role.research@1','P'))
+        d.execute('INSERT INTO agents VALUES (?,?,?)',('C','AGT-SRC','permanent'))
+        d.execute('INSERT INTO appointments VALUES (?,?,?,?,?)',('C','APT-SRC','AGT-SRC','P-SRC','active'))
+        d.execute('''INSERT INTO tasks(company_id,id,parent_id,state,accountable_appointment_id,
+            assigned_appointment_id,objective,revision) VALUES (?,?,?,?,?,?,?,?)''',
+            ('C','T-MAIN',None,'in_progress','APT','APT','main',1))
+        d.execute('''INSERT INTO tasks(company_id,id,parent_id,state,accountable_appointment_id,
+            assigned_appointment_id,objective,revision) VALUES (?,?,?,?,?,?,?,?)''',
+            ('C','T-SRC','T-MAIN','in_progress','APT-SRC','APT-SRC','src',1))
+        src_actor=Actor('C','AGT-SRC','APT-SRC')
+        w.add_evidence(src_actor,'T-SRC','EV-SRC','ref://ev-src','b'*64,'k-ev-src')
+        w.submit_report(src_actor,'T-SRC','R-SRC',1,'source findings',1,'k-rsrc',
+                        evidence_ids=('EV-SRC',))
+        with self.s.tx():
+            self.r.record_report_lineage(src_actor,'R-SRC',1)
+        w.begin_review(self.actor,'R-SRC',1,'k-br')
+        w.review_report(self.actor,'R-SRC',1,'REV-SRC','accepted','ok','k-rr')
+        src_rev=d.execute("SELECT revision FROM tasks WHERE company_id='C' AND id='T-SRC'").fetchone()['revision']
+        w.accept_task(self.actor,'T-SRC',src_rev,'k-acc')
+        # Evidence on T-MAIN created by APT-EVID (e.g. prior collaborator/handoff).
+        d.execute('INSERT INTO evidence VALUES(?,?,?,?,?,?)',
+                  ('C','EV-1','T-MAIN','APT-EVID','ref://ev1','a'*64))
+        w.submit_report(self.actor,'T-MAIN','R-MAIN',1,'combined findings',1,'k-rmain',
+                        evidence_ids=('EV-1',),source_reports=(('R-SRC',1),))
+        with self.s.tx():
+            self.r.record_report_lineage(self.actor,'R-MAIN',1)
+        contributors={r['contributor_agent_id'] for r in d.execute(
+            "SELECT contributor_agent_id FROM report_contributor_lineage WHERE company_id='C' AND report_id='R-MAIN' AND report_version=1")}
+        self.assertIn('AGT-EVID',contributors)
+        self.assertIn('AGT-SRC',contributors)
+        # Cyclic delegation data must raise SCHEMA_CYCLE_DETECTED instead of hanging.
+        d.execute('''INSERT INTO tasks(company_id,id,parent_id,state,accountable_appointment_id,
+            assigned_appointment_id,objective,revision) VALUES (?,?,?,?,?,?,?,?)''',
+            ('C','T-CYC-A',None,'in_progress','APT','APT','a',1))
+        d.execute('''INSERT INTO tasks(company_id,id,parent_id,state,accountable_appointment_id,
+            assigned_appointment_id,objective,revision) VALUES (?,?,?,?,?,?,?,?)''',
+            ('C','T-CYC-B','T-CYC-A','in_progress','APT','APT','b',1))
+        d.execute('''INSERT INTO delegations(company_id,id,parent_task_id,child_task_id,
+            offered_by_appointment_id,target_appointment_id,state,objective,revision)
+            VALUES (?,?,?,?,?,?,?,?,?)''',
+            ('C','DEL-1','T-CYC-A','T-CYC-B','APT','APT','accepted','ab',1))
+        d.execute('''INSERT INTO delegations(company_id,id,parent_task_id,child_task_id,
+            offered_by_appointment_id,target_appointment_id,state,objective,revision)
+            VALUES (?,?,?,?,?,?,?,?,?)''',
+            ('C','DEL-2','T-CYC-B','T-CYC-A','APT','APT','accepted','ba',1))
+        w.add_evidence(self.actor,'T-CYC-A','EV-CYC','ref://ev-cyc','c'*64,'k-ev-cyc')
+        w.submit_report(self.actor,'T-CYC-A','R-CYC',1,'cyc',1,'k-rcyc',
+                        evidence_ids=('EV-CYC',))
+        with self.s.tx():
+            with self.assertRaises(DomainError) as caught:
+                self.r.record_report_lineage(self.actor,'R-CYC',1)
+        self.assertEqual(caught.exception.code,'SCHEMA_CYCLE_DETECTED')
+
 if __name__ == '__main__':
     unittest.main()

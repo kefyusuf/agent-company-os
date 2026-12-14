@@ -820,5 +820,28 @@ class PolicyGatewayTests(unittest.TestCase):
             gateway.execute(self.ceo,cmd)
         self.assert_denied('CONFLICT_ATTEMPT_EXISTS',lambda:gateway.execute(self.ceo,cmd))
 
+    def test_trusted_host_reprovision_invalidates_prior_sessions_and_rejects_non_str_credential(self):
+        host=TrustedPrincipalHost()
+        host.provision('p-ceo','C-A','AGT-CEO','secret-1')
+        s1=host.issue('p-ceo','secret-1')
+        host.disable('p-ceo')
+        # Re-provisioning the same principal_ref must NOT revive s1 (even for another agent).
+        host.provision('p-ceo','C-A','AGT-CTO','secret-2')
+        with self.assertRaises(DomainError) as caught:
+            host.resolve(s1)
+        self.assertEqual(caught.exception.code,'AUTH_PRINCIPAL_DISABLED')
+        with self.assertRaises(DomainError) as bad_type:
+            host.issue('p-ceo',12345)  # type: ignore[arg-type]
+        self.assertEqual(bad_type.exception.code,'AUTH_BAD_CREDENTIAL')
+
+    def test_gateway_rejects_nan_and_non_json_target_payload(self):
+        adapter=ScriptedExternalAdapter()
+        gateway=self._decision_gateway(adapter)
+        for bad_payload in ({'x':float('nan')}, {'x':object()}):
+            bad_cmd=self.cmd('operation.dispatch',
+                {'attempt_id':'ATT-NAN','target_action':'external.demo',
+                 'target_resource':'external:demo','target_payload':bad_payload},key='op-nan')
+            self.assert_denied('SCHEMA_INVALID_PAYLOAD',lambda c=bad_cmd:gateway.execute(self.ceo,c))
+
 if __name__ == '__main__':
     unittest.main()
