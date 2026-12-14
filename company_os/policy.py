@@ -236,6 +236,9 @@ class PolicyEvaluator:
             # All hard denials happen before an approval can have any effect.
             if approval is not None and approval.status in ('denied', 'revoked'):
                 return deny('AUTH_APPROVAL_REJECTED')
+            if (approval is not None and context.actor_agent_id
+                    and approval.approver_id == context.actor_agent_id):
+                return deny('CONFLICT_SELF_APPROVAL')
             if (approval is None or approval.status != 'approved' or
                 approval.approver_kind != 'human' or not approval.approver_id or
                 approval.company_id != context.company_id or

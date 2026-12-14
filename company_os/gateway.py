@@ -15,7 +15,7 @@ from types import MappingProxyType
 from typing import Any, Mapping, TYPE_CHECKING
 from weakref import WeakKeyDictionary
 
-from .store import Actor, DomainError, Store
+from .store import Actor, DomainError, Store, canonical
 from .workflow import Workflows
 from .operations import ExternalOperationManager
 
@@ -82,20 +82,30 @@ class TrustedPrincipalHost:
     """
 
     def __init__(self):
-        self._sessions: WeakKeyDictionary[_Session, tuple[str, _Principal]] = \
+        self._sessions: WeakKeyDictionary[_Session, tuple[str, bytes, _Principal]] = \
             WeakKeyDictionary()
         self._registry: dict[str, dict] = {}
+        self._dummy_salt: bytes = secrets.token_bytes(16)
+        self._dummy_digest: str = hashlib.scrypt(
+            b'dummy-credential', salt=self._dummy_salt, n=2**14, r=8, p=1, dklen=32).hex()
+
+    @staticmethod
+    def _hash_credential(credential: str, salt: bytes) -> str:
+        return hashlib.scrypt(
+            credential.encode('utf-8'), salt=salt, n=2**14, r=8, p=1, dklen=32).hex()
 
     def provision(self, principal_ref: str, company_id: str, agent_id: str,
                   credential: str) -> None:
         """Trusted out-of-band registration; never reachable from commands."""
-        if not principal_ref or not company_id or not agent_id or not credential:
+        if (any(type(v) is not str or not v
+                for v in (principal_ref, company_id, agent_id, credential))):
             raise DomainError('AUTH_INVALID_PRINCIPAL_PROVISION')
-        salt = secrets.token_hex(16)
-        digest = hashlib.sha256((salt + credential).encode('utf-8')).hexdigest()
+        salt = secrets.token_bytes(16)
+        digest = self._hash_credential(credential, salt)
         self._registry[principal_ref] = {
             'company_id': company_id, 'agent_id': agent_id,
             'salt': salt, 'digest': digest, 'enabled': True,
+            'generation': secrets.token_bytes(16),
         }
 
     def disable(self, principal_ref: str) -> None:
@@ -105,16 +115,23 @@ class TrustedPrincipalHost:
             entry['enabled'] = False
 
     def issue(self, principal_ref: str, credential: str) -> object:
+        if type(principal_ref) is not str or type(credential) is not str:
+            raise DomainError('AUTH_BAD_CREDENTIAL')
         entry = self._registry.get(principal_ref)
         if entry is None or not entry['enabled']:
+            # Equalize timing with a dummy scrypt verification before failing.
+            dummy = self._hash_credential(credential, self._dummy_salt)
+            hmac.compare_digest(dummy, self._dummy_digest)
             raise DomainError('AUTH_BAD_CREDENTIAL')
-        candidate = hashlib.sha256(
-            (entry['salt'] + credential).encode('utf-8')).hexdigest()
+        candidate = self._hash_credential(credential, entry['salt'])
         if not hmac.compare_digest(candidate, entry['digest']):
             raise DomainError('AUTH_BAD_CREDENTIAL')
         session = _Session()
-        self._sessions[session] = (principal_ref,
-                                   _Principal(entry['company_id'], entry['agent_id']))
+        self._sessions[session] = (
+            principal_ref,
+            entry['generation'],
+            _Principal(entry['company_id'], entry['agent_id']),
+        )
         return session
 
     def resolve(self, session: object) -> _Principal:
@@ -126,9 +143,10 @@ class TrustedPrincipalHost:
         if item is None:
             raise DomainError('AUTH_UNTRUSTED_SESSION')
         entry = self._registry.get(item[0])
-        if entry is None or not entry['enabled']:
+        if (entry is None or not entry['enabled']
+                or not hmac.compare_digest(entry['generation'], item[1])):
             raise DomainError('AUTH_PRINCIPAL_DISABLED')
-        return item[1]
+        return item[2]
 
     def revoke(self, session: object) -> None:
         try:
@@ -208,6 +226,19 @@ class CommandGateway:
             raise DomainError('SCHEMA_INVALID_PAYLOAD')
         if any(type(payload[k]) is not t for k, t in spec.items()):
             raise DomainError('SCHEMA_INVALID_PAYLOAD')
+        for k, t in spec.items():
+            if t is dict:
+                try:
+                    canonical(payload[k])
+                except (TypeError, ValueError) as exc:
+                    raise DomainError('SCHEMA_INVALID_PAYLOAD') from exc
+        for token_key in ('attempt_id', 'new_attempt_id', 'decision_id',
+                          'target_action', 'target_resource'):
+            if token_key in payload:
+                val = payload[token_key]
+                if (not val or any(ord(c) < 32 or ord(c) >= 127 or c.isspace()
+                                   for c in val)):
+                    raise DomainError('SCHEMA_INVALID_PAYLOAD')
         for name in ('evidence_ids', 'source_reports'):
             if name not in payload:
                 continue
@@ -254,7 +285,8 @@ class CommandGateway:
                 # without creating new effects; the policy layer remains the
                 # authority (its rules may allow `paused`, and the evaluator
                 # invariant never allows `suspended`/`archived`).
-                if (action not in ('report.sources', 'operation.reconcile')
+                if (action not in ('report.sources', 'operation.reconcile',
+                                   'operation.recover')
                         and state['state'] != 'active'):
                     raise DomainError('AUTH_COMPANY_NOT_ACTIVE')
                 if action == 'task.create':

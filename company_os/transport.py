@@ -29,7 +29,9 @@ import functools
 import http.client
 import ipaddress
 import json
+import re
 import socket
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -37,6 +39,8 @@ from typing import Callable, Protocol, runtime_checkable
 
 LOOPBACK_HOSTS = frozenset({'127.0.0.1', 'localhost', '::1'})
 DENY_4XX = frozenset({400, 401, 403, 404, 405, 406, 409, 410, 418, 422})
+MAX_STATUS_BYTES = 65_536
+REQUEST_ID_RE = re.compile(r'^[A-Za-z0-9._:-]{1,128}$')
 
 
 def _default_resolver(hostname: str) -> list[str]:
@@ -46,12 +50,22 @@ def _default_resolver(hostname: str) -> list[str]:
 
 
 def _is_denied_address(address_text: str) -> bool:
-    """T-PR3 Q3 deny-list for non-loopback endpoints: private, loopback,
-    link-local (incl. cloud metadata), reserved, multicast and unspecified
-    addresses fail closed."""
+    """T-PR3 Q3 deny-list for non-loopback endpoints: fail closed unless
+    strictly globally routable (blocks private, loopback, link-local / cloud
+    metadata, CGNAT 100.64.0.0/10, reserved, multicast, unspecified, and
+    IPv4-mapped IPv6 variants)."""
     address = ipaddress.ip_address(address_text)
-    return (address.is_private or address.is_loopback or address.is_link_local
-            or address.is_reserved or address.is_multicast or address.is_unspecified)
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
+    return (not address.is_global or address.is_private or address.is_loopback
+            or address.is_link_local or address.is_reserved
+            or address.is_multicast or address.is_unspecified)
+
+
+def _sanitize_request_id(raw: str | None) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    return raw if REQUEST_ID_RE.match(raw) else None
 
 
 class _PinnedHTTPConnection(http.client.HTTPConnection):
@@ -157,12 +171,17 @@ class ExternalHttpTransport:
                  allowed_origins: frozenset[str] | set[str],
                  credential_resolver: Callable[[str], str | None],
                  timeout_seconds: float = 5.0,
-                 resolver: Callable[[str], list[str]] | None = None):
+                 resolver: Callable[[str], list[str]] | None = None,
+                 allowed_resources: dict[str, frozenset[str] | set[str]] | None = None):
         self.endpoints = dict(endpoints)
         self.allowed_origins = frozenset(allowed_origins)
         self.credential_resolver = credential_resolver
         self.timeout_seconds = timeout_seconds
         self.resolver = resolver or _default_resolver
+        self.allowed_resources = (
+            {k: frozenset(v) for k, v in allowed_resources.items()}
+            if allowed_resources is not None else None
+        )
         self._history: list[dict] = []
 
     def _validated_address(self, url: str) -> str | None:
@@ -193,8 +212,10 @@ class ExternalHttpTransport:
 
     def _open_pinned(self, url: str, request: urllib.request.Request):
         pinned = self._validated_address(url)
-        opener = urllib.request.build_opener(_DenyRedirects,
-                                             self._pinned_handler(url, pinned))
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            _DenyRedirects,
+            self._pinned_handler(url, pinned))
         return opener.open(request, timeout=self.timeout_seconds)
 
     def transport_key(self, attempt_id: str) -> str:
@@ -205,10 +226,11 @@ class ExternalHttpTransport:
         url = self.endpoints.get(action)
         if url is None:
             raise ValueError('TRANSPORT_ENDPOINT_NOT_ALLOWED')
-        origin = urllib.parse.urlparse(url).netloc
-        if origin not in self.allowed_origins:
-            raise ValueError('TRANSPORT_ENDPOINT_NOT_ALLOWED')
         parsed = urllib.parse.urlparse(url)
+        if parsed.username is not None or parsed.password is not None:
+            raise ValueError('TRANSPORT_ENDPOINT_NOT_ALLOWED')
+        if parsed.netloc not in self.allowed_origins:
+            raise ValueError('TRANSPORT_ENDPOINT_NOT_ALLOWED')
         if parsed.scheme == 'https':
             return url
         if parsed.scheme == 'http' and parsed.hostname in LOOPBACK_HOSTS:
@@ -217,13 +239,25 @@ class ExternalHttpTransport:
 
     def _credential(self, url: str) -> str:
         credential = self.credential_resolver(url)
-        if credential is None:
+        if (not isinstance(credential, str) or not credential.strip()
+                or any(ord(c) < 32 or ord(c) == 127 for c in credential)):
             raise ValueError('TRANSPORT_CREDENTIAL_UNAVAILABLE')
         return credential
+
+    def preflight(self, action: str) -> None:
+        """Validate endpoint allowlist, scheme, credential and DNS pre-Phase-1
+        so static boundary violations fail before committing an attempt."""
+        url = self._endpoint(action)
+        self._credential(url)
+        self._validated_address(url)
 
     def dispatch(self, attempt: dict) -> dict:
         """POST one attempt to its allowlisted endpoint; never raises for
         provider outcomes — only boundary violations raise (pre-network)."""
+        if self.allowed_resources is not None:
+            permitted = self.allowed_resources.get(attempt['action'], frozenset())
+            if attempt.get('resource_id') not in permitted:
+                raise ValueError('TRANSPORT_RESOURCE_NOT_ALLOWED')
         url = self._endpoint(attempt['action'])
         credential = self._credential(url)
         transport_key = attempt['transport_key']
@@ -254,29 +288,85 @@ class ExternalHttpTransport:
               url: str) -> tuple[str, str | None]:
         try:
             with self._open_pinned(url, request) as resp:
-                request_id = resp.headers.get('X-Request-Id')
+                request_id = _sanitize_request_id(resp.headers.get('X-Request-Id'))
                 return 'succeeded', request_id
         except urllib.error.HTTPError as exc:
+            request_id = _sanitize_request_id(
+                exc.headers.get('X-Request-Id') if exc.headers else None)
             if exc.code in DENY_4XX:
-                return 'failed', exc.headers.get('X-Request-Id')
-            return 'unknown', exc.headers.get('X-Request-Id')
+                return 'failed', request_id
+            return 'unknown', request_id
         except (TimeoutError, urllib.error.URLError, ConnectionError, OSError):
             return 'unknown', None
 
     def _lookup(self, record_ref: str, by: str) -> dict | None:
         entry = next((h for h in self._history if h[by] == record_ref), None)
-        if entry is None:
-            return None
-        outcome = self._query_provider(entry['endpoint'], entry['transport_key'])
-        return {'outcome': outcome, 'adapter_ref': entry['adapter_ref']}
+        if entry is not None:
+            outcome = self._query_provider(entry['endpoint'], entry['transport_key'])
+            return {'outcome': outcome, 'adapter_ref': entry['adapter_ref']}
+        if by == 'transport_key':
+            # Post-restart recovery: query configured allowlisted endpoints
+            # directly when in-memory history is absent.
+            seen: set[str] = set()
+            for url in self.endpoints.values():
+                if url in seen:
+                    continue
+                seen.add(url)
+                outcome_opt = self._query_provider_if_present(url, record_ref)
+                if outcome_opt is not None:
+                    return {'outcome': outcome_opt,
+                            'adapter_ref': 'HTTP-RECOVERED-' + record_ref}
+        return None
 
-    def _query_provider(self, url: str, transport_key: str) -> str:
-        """Status query against the provider; failures stay 'unknown' (G-T5)."""
+    def _query_provider_if_present(self, url: str,
+                                   transport_key: str) -> str | None:
         request = urllib.request.Request(
             url, method='GET', headers={'X-Idempotency-Key': transport_key})
         try:
             with self._open_pinned(url, request) as resp:
                 data = json.loads(resp.read().decode('utf-8'))
+                if not isinstance(data, dict):
+                    return 'unknown'
+                outcome = data.get('outcome')
+                return outcome if outcome in ('succeeded', 'failed', 'unknown') \
+                    else 'unknown'
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                return None
+            return 'unknown'
+        except (urllib.error.URLError, TimeoutError,
+                ConnectionError, OSError, ValueError):
+            return 'unknown'
+
+    def _read_bounded(self, resp, deadline: float) -> bytes:
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            if time.monotonic() > deadline:
+                raise TimeoutError('TRANSPORT_READ_DEADLINE_EXCEEDED')
+            chunk = resp.read(min(8192, MAX_STATUS_BYTES + 1 - total))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_STATUS_BYTES:
+                raise ValueError('TRANSPORT_STATUS_BODY_TOO_LARGE')
+            chunks.append(chunk)
+        return b''.join(chunks)
+
+    def _query_provider(self, url: str, transport_key: str) -> str:
+        """Status query against the provider; failures stay 'unknown' (G-T5)."""
+        credential = self._credential(url)
+        request = urllib.request.Request(
+            url, method='GET',
+            headers={'X-Idempotency-Key': transport_key,
+                     'Authorization': 'Bearer ' + credential})
+        deadline = time.monotonic() + self.timeout_seconds
+        try:
+            with self._open_pinned(url, request) as resp:
+                raw = self._read_bounded(resp, deadline)
+                data = json.loads(raw.decode('utf-8'))
+                if not isinstance(data, dict):
+                    return 'unknown'
                 outcome = data.get('outcome')
                 return outcome if outcome in ('succeeded', 'failed', 'unknown') \
                     else 'unknown'
