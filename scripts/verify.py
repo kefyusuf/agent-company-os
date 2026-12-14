@@ -36,8 +36,9 @@ REQUIRED_TEST_FILES = (
     "tests/test_sqlite_hardening.py",
     "tests/test_contract_conformance.py",
     "tests/test_concurrency.py",
+    "tests/test_webfetch.py",
 )
-MIN_ACCEPTED_TESTS = 332
+MIN_ACCEPTED_TESTS = 340
 
 
 def inventory() -> tuple[int, list[str]]:
