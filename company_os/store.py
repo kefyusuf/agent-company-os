@@ -102,7 +102,52 @@ CREATE TABLE IF NOT EXISTS command_receipts (
   command_type TEXT NOT NULL, digest TEXT NOT NULL, result TEXT NOT NULL,
   PRIMARY KEY(company_id,key)
 );
+CREATE INDEX IF NOT EXISTS idx_tasks_parent ON tasks(company_id,parent_id);
+CREATE INDEX IF NOT EXISTS idx_audit_company_event ON audit_events(company_id,event_id);
+-- INV-013/INV-019: audit history and command receipts are append-only.
+CREATE TRIGGER IF NOT EXISTS deny_audit_event_update
+BEFORE UPDATE ON audit_events
+BEGIN SELECT RAISE(ABORT,'IMMUTABLE_AUDIT_EVENT'); END;
+CREATE TRIGGER IF NOT EXISTS deny_audit_event_delete
+BEFORE DELETE ON audit_events
+BEGIN SELECT RAISE(ABORT,'IMMUTABLE_AUDIT_EVENT'); END;
+CREATE TRIGGER IF NOT EXISTS deny_command_receipt_update
+BEFORE UPDATE ON command_receipts
+BEGIN SELECT RAISE(ABORT,'IMMUTABLE_COMMAND_RECEIPT'); END;
+CREATE TRIGGER IF NOT EXISTS deny_command_receipt_delete
+BEFORE DELETE ON command_receipts
+BEGIN SELECT RAISE(ABORT,'IMMUTABLE_COMMAND_RECEIPT'); END;
 """
+
+# Schema versioning (SQLite PRAGMA user_version): v1 is the idempotent
+# CREATE-IF-NOT-EXISTS baseline above. Future migrations append ordered,
+# transactional steps here and bump this constant; never edit v1 in place
+# for an already-released database.
+SCHEMA_VERSION = 1
+
+
+def initialize_schema(db: sqlite3.Connection, ddl: str) -> None:
+    """Apply one module DDL block outside any open transaction.
+
+    executescript() implicitly commits, so running it inside a caller's
+    transaction would silently break atomicity; fail closed instead
+    (mirrors the existing guards in policy_store/operations).
+    """
+    if db.in_transaction:
+        raise DomainError('SCHEMA_INITIALIZE_OUTSIDE_TRANSACTION')
+    db.executescript(ddl)
+
+
+def apply_migrations(db: sqlite3.Connection) -> None:
+    """Central versioned migration runner for the core schema."""
+    if db.in_transaction:
+        raise DomainError('SCHEMA_INITIALIZE_OUTSIDE_TRANSACTION')
+    version = db.execute('PRAGMA user_version').fetchone()[0]
+    if version > SCHEMA_VERSION:
+        raise DomainError('SCHEMA_VERSION_UNSUPPORTED')
+    if version < 1:
+        initialize_schema(db, SCHEMA)
+        db.execute(f'PRAGMA user_version={SCHEMA_VERSION}')
 
 
 def canonical(value: object) -> str:
@@ -114,7 +159,15 @@ class Store:
     def __init__(self, path: str | Path, *, fixture_bootstrap: bool = False):
         self.db = sqlite3.connect(str(path), isolation_level=None, timeout=5)
         self.db.row_factory = sqlite3.Row
-        self.db.executescript(SCHEMA)
+        # File-backed DBs: WAL gives one writer + concurrent readers and
+        # FULL synchronous guarantees commits survive power loss (SQLite
+        # docs: atomic commit / durability guidance). In-memory DBs keep
+        # the default memory journal, which has no WAL meaning.
+        if str(path) != ':memory:':
+            self.db.execute('PRAGMA journal_mode=WAL')
+        self.db.execute('PRAGMA synchronous=FULL')
+        self.db.execute('PRAGMA busy_timeout=5000')
+        apply_migrations(self.db)
         self.fixture_bootstrap = fixture_bootstrap
         self._savepoint_sequence = 0
 
@@ -156,6 +209,24 @@ class Store:
                event_type,actor_ref,payload,occurred_at) VALUES (?,?,?,?,?,?,?)''',
             (company,kind,item,event,actor,canonical(payload),
              datetime.now(timezone.utc).isoformat()))
+
+    def refund_policy_budget(self, company: str, units: int, actor_ref: str,
+                             attempt_id: str) -> None:
+        """Single encapsulated interface for returning reserved policy budget.
+
+        Operations code must not issue its own policy_budgets UPDATEs: the
+        refund, its rowcount guard and its audit event live here so every
+        caller settles budget identically (inside the caller's transaction).
+        """
+        if units < 0:
+            raise DomainError('POLICY_BUDGET_REFUND_INVALID')
+        cursor = self.db.execute(
+            'UPDATE policy_budgets SET remaining_units=remaining_units+? WHERE company_id=?',
+            (units, company))
+        if cursor.rowcount != 1:
+            raise DomainError('POLICY_BUDGET_NOT_FOUND')
+        self.audit(company, 'policy_budget', company, 'operation.cost_refunded',
+                   actor_ref, {'attempt_id': attempt_id, 'units': units})
 
     def bootstrap(self, company: str, positions: list[tuple[str,str,str|None,str,str]]) -> Actor:
         """Fixture-only single-transaction setup, never a public provisioning API."""

@@ -263,6 +263,7 @@ class CommandGateway:
         # the command transaction (phase 1) and settle in a second transaction
         # after that commit (phase 2) — commit-then-dispatch, G-T1.
         two_phase: tuple[dict, dict, str] | None = None
+        pending: str | None = None  # 'reconcile' | 'recover': fetch outside tx
         try:
             action, p = self._validate(command)
             if command['company_id'] != principal.company_id:
@@ -337,8 +338,12 @@ class CommandGateway:
                     elif action == 'operation.reconcile':
                         if self._operations is None:
                             raise DomainError('OPERATIONS_NOT_CONFIGURED')
-                        result = self._operations.reconcile(
-                            actor, p, command['key'])
+                        # Phase 1 commits unknown->reconciling; the adapter
+                        # status fetch runs after this commit (no HTTP I/O
+                        # under BEGIN IMMEDIATE, CWE-667/400).
+                        self._operations.begin_reconcile(actor, p, command['key'])
+                        pending = 'reconcile'
+                        two_phase = (p, {}, command['key'])
                     elif action == 'operation.decide':
                         if self._operations is None:
                             raise DomainError('OPERATIONS_NOT_CONFIGURED')
@@ -359,8 +364,11 @@ class CommandGateway:
                     elif action == 'operation.recover':
                         if self._operations is None:
                             raise DomainError('OPERATIONS_NOT_CONFIGURED')
-                        result = self._operations.recover(
-                            actor, p, command['key'])
+                        # Phase 1 snapshots mid-flight state; evidence fetch
+                        # and settlement run after this commit.
+                        self._operations.begin_recover(actor, p, command['key'])
+                        pending = 'recover'
+                        two_phase = (p, {}, command['key'])
                     else:
                         result = self._dispatch(action, actor, p, command['key'])
                         if action == 'report.submit':
@@ -378,6 +386,27 @@ class CommandGateway:
             # The phase-1 authorization commit is durable here (G-T1). Phase 2
             # runs outside it (owner decision Q2): effect first, then a short
             # settlement transaction that also writes the append-only receipt.
+            if pending is not None:
+                if self._operations is None:
+                    raise DomainError('OPERATIONS_NOT_CONFIGURED')
+                original_p, _phase2, key = two_phase
+                if pending == 'reconcile':
+                    evidence = self._operations.fetch_reconcile_evidence(
+                        actor, original_p)
+                    with self._store.tx():
+                        result = self._operations.settle_reconcile(
+                            actor, original_p, evidence, key)
+                        self._policy_resolver.save_gateway_receipt(
+                            actor, action, original_p, key, policy_info, result)
+                else:
+                    evidence = self._operations.fetch_recover_evidence(
+                        actor, original_p)
+                    with self._store.tx():
+                        result = self._operations.settle_recover(
+                            actor, original_p, evidence, key)
+                        self._policy_resolver.save_gateway_receipt(
+                            actor, action, original_p, key, policy_info, result)
+                return result
             if two_phase is not None:
                 if self._operations is None:
                     # Unreachable: two_phase is only set under a configured

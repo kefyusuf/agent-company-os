@@ -30,7 +30,7 @@ import hashlib
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
-from .store import Actor, DomainError, Store, canonical
+from .store import Actor, DomainError, Store, canonical, initialize_schema
 
 if TYPE_CHECKING:
     from .transport import ExternalAdapter
@@ -50,7 +50,7 @@ CREATE TABLE IF NOT EXISTS operation_attempts (
     policy_version TEXT NOT NULL,
     rule_digest TEXT NOT NULL,
     consumed_approval_id TEXT,
-    reserved_cost_units INTEGER NOT NULL DEFAULT 0,
+    reserved_cost_units INTEGER NOT NULL DEFAULT 0 CHECK(reserved_cost_units >= 0),
     guard_key TEXT NOT NULL,
     transport_key TEXT,
     adapter_ref TEXT,
@@ -59,8 +59,19 @@ CREATE TABLE IF NOT EXISTS operation_attempts (
     updated_at TEXT NOT NULL,
     PRIMARY KEY(company_id,id),
     FOREIGN KEY(company_id,attempted_by_appointment_id)
-        REFERENCES appointments(company_id,id)
+        REFERENCES appointments(company_id,id),
+    -- Composition order: SQLitePolicyResolver (owner of policy_approvals)
+    -- is constructed before this manager, as in every gateway fixture.
+    FOREIGN KEY(company_id,consumed_approval_id)
+        REFERENCES policy_approvals(company_id,id)
 );
+CREATE INDEX IF NOT EXISTS idx_attempts_guard_state
+    ON operation_attempts(company_id,guard_key,state);
+CREATE TRIGGER IF NOT EXISTS deny_attempt_delete
+BEFORE DELETE ON operation_attempts
+BEGIN
+    SELECT RAISE(ABORT,'IMMUTABLE_ATTEMPT');
+END;
 -- Attempt identity/binding columns never change after insertion; only the
 -- lifecycle columns (state, adapter_ref, evidence_ref, updated_at) move.
 -- transport_key is recorded once at authorization (T-PR1, G-T4) and is
@@ -100,6 +111,8 @@ CREATE TABLE IF NOT EXISTS operation_reconciliations (
     FOREIGN KEY(company_id,decided_by_appointment_id)
         REFERENCES appointments(company_id,id)
 );
+CREATE INDEX IF NOT EXISTS idx_reconciliations_attempt_decision
+    ON operation_reconciliations(company_id,attempt_id,decision);
 CREATE TRIGGER IF NOT EXISTS immutable_reconciliation_decision
 BEFORE UPDATE ON operation_reconciliations
 BEGIN
@@ -252,7 +265,7 @@ class ExternalOperationManager:
             raise DomainError('OPERATIONS_INITIALIZE_OUTSIDE_TRANSACTION')
         self.store = store
         self.adapter = adapter
-        store.db.executescript(OPERATIONS_SCHEMA)
+        initialize_schema(store.db, OPERATIONS_SCHEMA)
 
     def _transition(self, company: str, attempt_id: str, old: str, new: str,
                     actor_ref: str, metadata: dict) -> None:
@@ -412,49 +425,69 @@ class ExternalOperationManager:
         self._transition(company, attempt_id, 'dispatched', outcome, actor_ref,
                          {'evidence_ref': call['evidence_ref']})
         if outcome == 'failed' and row['reserved_cost_units'] > 0:
-            self.store.db.execute(
-                'UPDATE policy_budgets SET remaining_units=remaining_units+? WHERE company_id=?',
-                (row['reserved_cost_units'], company))
-            self.store.audit(company, 'policy_budget', company,
-                             'operation.cost_refunded', actor_ref,
-                             {'attempt_id': attempt_id,
-                              'units': row['reserved_cost_units']})
+            self.store.refund_policy_budget(
+                company, row['reserved_cost_units'], actor_ref, attempt_id)
         # succeeded: cost consumed; unknown: held until reconciliation (D-PR2).
         return {'attempt_id': attempt_id, 'state': outcome,
                 'adapter_ref': call['adapter_ref'],
                 'resource_id': payload['target_resource']}
 
-    def reconcile(self, actor: Actor, payload: dict, receipt_key: str) -> dict:
-        """Reconcile one dispatched attempt inside the caller's transaction.
+    def _is_network_adapter(self) -> bool:
+        return bool(getattr(self.adapter, 'network_transport', False))
 
-        The gateway re-enforces the role-gated `operation.reconcile` policy
-        before this runs (owner decision: trusted-host command, audited).
-        The adapter status for the attempt's adapter_ref is the only evidence:
-        settled evidence resolves the attempt (refund on `failed` per the
-        owner decisions); unknown or absent evidence records the **terminal**
-        `unresolved` state and stops — no state may be inferred (FIX-10).
+    def begin_reconcile(self, actor: Actor, payload: dict, receipt_key: str) -> dict:
+        """Phase 1 (caller's transaction): move `unknown` -> `reconciling`.
+
+        Resumable: an attempt already resting at `reconciling` (crash
+        between phases) re-enters without a second transition. No adapter
+        I/O happens here, so the BEGIN IMMEDIATE write lock is held only
+        for this short bookkeeping commit.
         """
         if not self.store.db.in_transaction:
             raise DomainError('POLICY_REQUIRES_TRANSACTION')
         company = actor.company_id
         attempt_id = payload['attempt_id']
         attempt = self.store.db.execute(
-            '''SELECT state,adapter_ref,reserved_cost_units
-               FROM operation_attempts WHERE company_id=? AND id=?''',
-            (company, attempt_id)).fetchone()
+            '''SELECT state,adapter_ref FROM operation_attempts
+               WHERE company_id=? AND id=?''', (company, attempt_id)).fetchone()
         if attempt is None:
             raise DomainError('REFERENCE_ATTEMPT_NOT_FOUND')
-        if attempt['state'] != 'unknown':
-            # Reconciliation starts only from `unknown`: dispatched outcomes
-            # are already settled, and `unresolved` is terminal until a human
-            # reconciliation decision exists (D-PR3).
+        if attempt['state'] == 'unknown':
+            actor_ref = f'agent:{actor.agent_id}@{actor.appointment_id}'
+            self._transition(company, attempt_id, 'unknown', 'reconciling',
+                             actor_ref, {'receipt': receipt_key})
+        elif attempt['state'] != 'reconciling':
             raise DomainError('OPERATION_RECONCILE_NOT_ALLOWED')
+        return {'attempt_id': attempt_id, 'adapter_ref': attempt['adapter_ref']}
+
+    def fetch_reconcile_evidence(self, actor: Actor, payload: dict) -> dict | None:
+        """Phase 2a: adapter status lookup OUTSIDE any transaction."""
+        if self.store.db.in_transaction:
+            raise DomainError('OPERATIONS_EFFECT_OUTSIDE_TRANSACTION')
+        company = actor.company_id
+        attempt_id = payload['attempt_id']
+        row = self.store.db.execute(
+            '''SELECT state,adapter_ref FROM operation_attempts
+               WHERE company_id=? AND id=?''', (company, attempt_id)).fetchone()
+        if row is None or row['state'] != 'reconciling':
+            raise DomainError('OPERATION_ATTEMPT_STALE')
+        if row['adapter_ref'] is None:
+            return None
+        return self.adapter.status(row['adapter_ref'])
+
+    def settle_reconcile(self, actor: Actor, payload: dict,
+                         evidence: dict | None, receipt_key: str) -> dict:
+        """Phase 2b (caller's transaction): apply fetched evidence once."""
+        if not self.store.db.in_transaction:
+            raise DomainError('POLICY_REQUIRES_TRANSACTION')
+        company = actor.company_id
+        attempt_id = payload['attempt_id']
+        attempt = self.store.db.execute(
+            '''SELECT state,reserved_cost_units FROM operation_attempts
+               WHERE company_id=? AND id=?''', (company, attempt_id)).fetchone()
+        if attempt is None or attempt['state'] != 'reconciling':
+            raise DomainError('OPERATION_ATTEMPT_STALE')
         actor_ref = f'agent:{actor.agent_id}@{actor.appointment_id}'
-        self._transition(company, attempt_id, 'unknown', 'reconciling', actor_ref,
-                         {'receipt': receipt_key})
-        evidence = None
-        if attempt['adapter_ref'] is not None:
-            evidence = self.adapter.status(attempt['adapter_ref'])
         if evidence is None or evidence['outcome'] == 'unknown':
             self._transition(company, attempt_id, 'reconciling', 'unresolved',
                              actor_ref, {'reason': 'no_settled_evidence'})
@@ -463,15 +496,23 @@ class ExternalOperationManager:
         self._transition(company, attempt_id, 'reconciling', outcome, actor_ref,
                          {'adapter_ref': evidence['adapter_ref']})
         if outcome == 'failed' and attempt['reserved_cost_units'] > 0:
-            self.store.db.execute(
-                'UPDATE policy_budgets SET remaining_units=remaining_units+? WHERE company_id=?',
-                (attempt['reserved_cost_units'], company))
-            self.store.audit(company, 'policy_budget', company,
-                             'operation.cost_refunded', actor_ref,
-                             {'attempt_id': attempt_id,
-                              'units': attempt['reserved_cost_units']})
-        # succeeded: held cost is now consumed; unresolved: still held (D-PR3 settles).
+            self.store.refund_policy_budget(
+                company, attempt['reserved_cost_units'], actor_ref, attempt_id)
         return {'attempt_id': attempt_id, 'state': outcome}
+
+    def reconcile(self, actor: Actor, payload: dict, receipt_key: str) -> dict:
+        """Legacy in-transaction reconcile for in-process fixture adapters.
+
+        Network transports must use begin/fetch/settle via the gateway:
+        their status call is blocking HTTP I/O and may never run while
+        BEGIN IMMEDIATE is held (CWE-667/400).
+        """
+        if self._is_network_adapter():
+            raise DomainError('OPERATIONS_RECONCILE_REQUIRES_TWO_PHASE')
+        snapshot = self.begin_reconcile(actor, payload, receipt_key)
+        evidence = (self.adapter.status(snapshot['adapter_ref'])
+                    if snapshot['adapter_ref'] is not None else None)
+        return self.settle_reconcile(actor, payload, evidence, receipt_key)
 
     def decide(self, actor: Actor, payload: dict, policy_info: dict,
                receipt_key: str) -> dict:
@@ -609,18 +650,11 @@ class ExternalOperationManager:
                                 command_action='operation.reissue')
         return {'reissued_to': new_attempt_id, 'decision_id': decision_id}
 
-    def recover(self, actor: Actor, payload: dict, receipt_key: str) -> dict:
-        """T-PR1 recovery (G-T2): resolve one mid-flight attempt.
+    def begin_recover(self, actor: Actor, payload: dict, receipt_key: str) -> dict:
+        """Phase 1 (caller's transaction): validate + snapshot mid-flight state.
 
-        Valid from attempts resting at `authorized` or `dispatched` without a
-        settled outcome — the rest states the two-phase shape introduces. The
-        adapter status for the pre-call transport identity is the ONLY
-        evidence (owner decision #1, M5.5): settled evidence applies the
-        missing lifecycle transitions and settles the budget; no or ambiguous
-        evidence maps the attempt to `unknown` (owner Q1), entering the
-        existing human-gated reconcile/decide path unchanged. Recovery NEVER
-        re-dispatches (owner decision #2): the only redispatch paths remain
-        D-PR3 reissue or a fresh attempt with fresh authorization.
+        No transition and no adapter I/O: a crash after this commit leaves
+        the attempt at `authorized`/`dispatched`, so recovery is retryable.
         """
         if not self.store.db.in_transaction:
             raise DomainError('POLICY_REQUIRES_TRANSACTION')
@@ -634,14 +668,52 @@ class ExternalOperationManager:
             raise DomainError('REFERENCE_ATTEMPT_NOT_FOUND')
         if row['state'] not in ('authorized', 'dispatched'):
             raise DomainError('OPERATION_RECOVER_NOT_ALLOWED')
+        return {'attempt_id': attempt_id, 'state': row['state'],
+                'transport_key': row['transport_key'],
+                'adapter_ref': row['adapter_ref'],
+                'reserved_cost_units': row['reserved_cost_units']}
+
+    def fetch_recover_evidence(self, actor: Actor, payload: dict) -> dict | None:
+        """Phase 2a: status-by-transport-key lookup OUTSIDE any transaction."""
+        if self.store.db.in_transaction:
+            raise DomainError('OPERATIONS_EFFECT_OUTSIDE_TRANSACTION')
+        company = actor.company_id
+        attempt_id = payload['attempt_id']
+        row = self.store.db.execute(
+            '''SELECT state,transport_key FROM operation_attempts
+               WHERE company_id=? AND id=?''', (company, attempt_id)).fetchone()
+        if row is None or row['state'] not in ('authorized', 'dispatched'):
+            raise DomainError('OPERATION_ATTEMPT_STALE')
+        if row['transport_key'] is None:
+            return None
+        return self.adapter.status_for_transport(row['transport_key'])
+
+    def settle_recover(self, actor: Actor, payload: dict,
+                       evidence: dict | None, receipt_key: str) -> dict:
+        """Phase 2b (caller's transaction): apply recovery evidence once.
+
+        Recovery NEVER re-dispatches (owner decision #2): settled evidence
+        applies the missing lifecycle transitions and settles the budget;
+        no/ambiguous evidence maps the attempt to `unknown`, entering the
+        existing human-gated reconcile/decide path unchanged.
+        """
+        if not self.store.db.in_transaction:
+            raise DomainError('POLICY_REQUIRES_TRANSACTION')
+        company = actor.company_id
+        attempt_id = payload['attempt_id']
+        row = self.store.db.execute(
+            '''SELECT state,transport_key,adapter_ref,reserved_cost_units
+               FROM operation_attempts WHERE company_id=? AND id=?''',
+            (company, attempt_id)).fetchone()
+        if row is None:
+            raise DomainError('REFERENCE_ATTEMPT_NOT_FOUND')
+        if row['state'] not in ('authorized', 'dispatched'):
+            raise DomainError('OPERATION_RECOVER_NOT_ALLOWED')
+        from_state = row['state']
         actor_ref = f'agent:{actor.agent_id}@{actor.appointment_id}'
-        evidence = None
-        if row['transport_key'] is not None:
-            evidence = self.adapter.status_for_transport(row['transport_key'])
         if evidence is not None and evidence['outcome'] in ('succeeded', 'failed'):
             outcome = evidence['outcome']
             if row['adapter_ref'] is None:
-                # The ledger learns the adapter reference from the evidence.
                 self.store.db.execute(
                     '''UPDATE operation_attempts
                        SET adapter_ref=?, evidence_ref=?, updated_at=?
@@ -656,18 +728,10 @@ class ExternalOperationManager:
                              {'evidence_ref': 'evidence:' + evidence['adapter_ref'],
                               'recovered': True})
             if outcome == 'failed' and row['reserved_cost_units'] > 0:
-                self.store.db.execute(
-                    'UPDATE policy_budgets SET remaining_units=remaining_units+? WHERE company_id=?',
-                    (row['reserved_cost_units'], company))
-                self.store.audit(company, 'policy_budget', company,
-                                 'operation.cost_refunded', actor_ref,
-                                 {'attempt_id': attempt_id,
-                                  'units': row['reserved_cost_units']})
+                self.store.refund_policy_budget(
+                    company, row['reserved_cost_units'], actor_ref, attempt_id)
             result_state = outcome
         else:
-            # No settled evidence: the outcome is genuinely undetermined.
-            # Preserve any adapter_ref learned from recovery so a later
-            # reconcile() can still query the provider instead of skipping it.
             if (evidence is not None and evidence.get('adapter_ref') is not None
                     and row['adapter_ref'] is None):
                 self.store.db.execute(
@@ -681,10 +745,24 @@ class ExternalOperationManager:
             result_state = 'unknown'
         self.store.audit(company, 'operation_attempt', attempt_id,
                          'operation.recovered', actor_ref,
-                         {'from': row['state'], 'to': result_state,
+                         {'from': from_state, 'to': result_state,
                           'receipt': receipt_key})
         return {'attempt_id': attempt_id, 'state': result_state,
                 'recovered': True}
+
+    def recover(self, actor: Actor, payload: dict, receipt_key: str) -> dict:
+        """Legacy in-transaction recovery for in-process fixture adapters.
+
+        Network transports must use begin/fetch/settle via the gateway:
+        their status call is blocking HTTP I/O and may never run while
+        BEGIN IMMEDIATE is held (CWE-667/400).
+        """
+        if self._is_network_adapter():
+            raise DomainError('OPERATIONS_RECOVER_REQUIRES_TWO_PHASE')
+        snapshot = self.begin_recover(actor, payload, receipt_key)
+        evidence = (self.adapter.status_for_transport(snapshot['transport_key'])
+                    if snapshot['transport_key'] is not None else None)
+        return self.settle_recover(actor, payload, evidence, receipt_key)
 
     @staticmethod
     def _expiry(value: str) -> datetime:
