@@ -656,7 +656,7 @@ class SQLitePolicyResolver:
             'authorization',
             action,
             'authorization.replay_permitted' if replay_receipt is not None else 'authorization.permitted',
-            f'agent:{actor.agent_id}@{actor.appointment_id}',
+            actor.actor_ref(),
             {'policy_version': book.version, 'action': action, 'resource_id': resource_id, 'task_id': task_id},
         )
         return {
@@ -850,6 +850,6 @@ class SQLitePolicyResolver:
             'approval',
             approval_id,
             'approval.consumed',
-            f'agent:{actor.agent_id}@{actor.appointment_id}',
+            actor.actor_ref(),
             {'action': action, 'receipt': receipt_key},
         )

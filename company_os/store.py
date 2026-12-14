@@ -23,11 +23,26 @@ class DomainError(Exception):
         super().__init__(code)
 
 
+ACTOR_KINDS = frozenset({'agent', 'human', 'system_service'})
+
+
 @dataclass(frozen=True)
 class Actor:
     company_id: str
     agent_id: str
     appointment_id: str
+    # FIX-06: authenticated actor kinds are explicit, never inferred from
+    # role strings or payloads. Defaults to 'agent' for fixture callers;
+    # trusted hosts set the real kind at composition time.
+    kind: str = 'agent'
+
+    def __post_init__(self) -> None:
+        if self.kind not in ACTOR_KINDS:
+            raise DomainError('AUTH_ACTOR_KIND_INVALID')
+
+    def actor_ref(self) -> str:
+        """Canonical audit actor reference: ``<kind>:<id>@<appointment>``."""
+        return f'{self.kind}:{self.agent_id}@{self.appointment_id}'
 
 
 SCHEMA = """
@@ -248,7 +263,7 @@ class Store:
         try:
             with self.tx():
                 self.db.execute('INSERT INTO companies(id) VALUES (?)', (company,))
-                self.audit(company, 'company', company, 'company.provisioned', 'system:fixture', {})
+                self.audit(company, 'company', company, 'company.provisioned', 'system_service:fixture', {})
                 for pid, role, manager, agent, appt in positions:
                     if (role == 'core.ceo@1') != (manager is None):
                         raise DomainError('ORG_INVALID_ROOT')
@@ -257,7 +272,9 @@ class Store:
                     self.db.execute(
                         'INSERT INTO appointments VALUES (?,?,?,?,?)', (company, appt, agent, pid, 'active')
                     )
-                    self.audit(company, 'appointment', appt, 'appointment.created', 'system:fixture', {'position': pid})
+                    self.audit(
+                        company, 'appointment', appt, 'appointment.created', 'system_service:fixture', {'position': pid}
+                    )
         except sqlite3.IntegrityError as e:
             raise DomainError('SCHEMA_CONSTRAINT') from e
         return Actor(company, ceo_entries[0][3], ceo_entries[0][4])
@@ -348,7 +365,7 @@ class Store:
                 'task',
                 task_id,
                 'task.created',
-                f'{actor.agent_id}@{actor.appointment_id}',
+                actor.actor_ref(),
                 {'parent': parent_id},
             )
             self.save_receipt(company, key, 'CreateTask', digest, result)
@@ -394,7 +411,7 @@ class Store:
                 'task',
                 task_id,
                 'task.' + target,
-                f'{actor.agent_id}@{actor.appointment_id}',
+                actor.actor_ref(),
                 {'from': task['state'], 'to': target},
             )
             self.save_receipt(company, key, 'TransitionTask', digest, result)

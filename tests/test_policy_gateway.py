@@ -182,7 +182,7 @@ class PolicyGatewayTests(unittest.TestCase):
         # An older trusted fixture command may have succeeded without the
         # new policy ledger. Its receipt is NOT policy authorization evidence.
         command = self.cmd(key='legacy-created')
-        legacy = CommandGateway(self.store, self.host)
+        legacy = CommandGateway(self.store, self.host, allow_unattested_fixture=True)
         first = legacy.execute(self.ceo, command)
         self.assertEqual(first['state'], 'draft')
         self.assert_denied('AUTH_UNATTESTED_LEGACY_RECEIPT', lambda: self.gateway.execute(self.ceo, command))

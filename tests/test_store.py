@@ -133,6 +133,16 @@ class ContractFoundationTests(unittest.TestCase):
         )
         self.assertIsNone(self.store.db.execute('SELECT 1 FROM companies WHERE id=?', ('COMPANY-OTHER',)).fetchone())
 
+    def test_actor_kind_validation_and_actor_ref_format(self):
+        actor = Actor('C', 'AGT-1', 'APT-1')
+        self.assertEqual(actor.kind, 'agent')
+        self.assertEqual(actor.actor_ref(), 'agent:AGT-1@APT-1')
+        human = Actor('C', 'HUMAN-1', 'APT-2', 'human')
+        self.assertEqual(human.actor_ref(), 'human:HUMAN-1@APT-2')
+        with self.assertRaises(DomainError) as caught:
+            Actor('C', 'AGT-1', 'APT-1', 'robot')
+        self.assertEqual(caught.exception.code, 'AUTH_ACTOR_KIND_INVALID')
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -34,7 +34,12 @@ class WorkflowTests(unittest.TestCase):
             self.store.db.execute("UPDATE companies SET state='active' WHERE id='COMPANY-DEMO-001'")
             self.store.db.execute("UPDATE agents SET kind='temporary' WHERE id='AGT-RESEARCH'")
             self.store.audit(
-                'COMPANY-DEMO-001', 'company', 'COMPANY-DEMO-001', 'fixture.simulated_activation', 'system:fixture', {}
+                'COMPANY-DEMO-001',
+                'company',
+                'COMPANY-DEMO-001',
+                'fixture.simulated_activation',
+                'system_service:fixture',
+                {},
             )
         self.w = Workflows(self.store)
         self.store.create_task(
@@ -344,8 +349,17 @@ class WorkflowTests(unittest.TestCase):
         )
         # A matching report exists, but only the explicitly selected one may be reviewed.
         self.store.db.execute(
-            '''INSERT INTO reports VALUES (?,?,?,?,?,?,?)''',
-            ('COMPANY-DEMO-001', 'R-OTHER', 1, 'CTO-TASK', 'APPOINT-CTO', 'AGT-CTO', 'Other submitted report fixture'),
+            '''INSERT INTO reports VALUES (?,?,?,?,?,?,?,?)''',
+            (
+                'COMPANY-DEMO-001',
+                'R-OTHER',
+                1,
+                'CTO-TASK',
+                'APPOINT-CTO',
+                'AGT-CTO',
+                'Other submitted report fixture',
+                None,
+            ),
         )
         self.denies(
             'AUTH_REVIEW_CONTEXT_MISMATCH',
@@ -460,8 +474,8 @@ class WorkflowTests(unittest.TestCase):
         self.w.review_report(ceo, 'R-CTO', 1, 'REVIEW-R-CTO', 'accepted', 'ok', 'review-R-CTO')
         # A newer, never-reviewed report on the same task must block acceptance.
         self.store.db.execute(
-            "INSERT INTO reports VALUES(?,?,?,?,?,?,?)",
-            ('COMPANY-DEMO-001', 'R-NEWER', 1, 'CTO-TASK', 'APPOINT-CTO', 'AGT-CTO', 'unreviewed'),
+            "INSERT INTO reports VALUES(?,?,?,?,?,?,?,?)",
+            ('COMPANY-DEMO-001', 'R-NEWER', 1, 'CTO-TASK', 'APPOINT-CTO', 'AGT-CTO', 'unreviewed', None),
         )
         revision = self.store.task(ceo, 'CTO-TASK')['revision']
         self.denies(
@@ -541,6 +555,76 @@ class WorkflowTests(unittest.TestCase):
             'SCHEMA_REQUIRED_FIELD',
             lambda: self.store.create_task(self.ceo, 'T-BAD', None, 'APPOINT-CEO', 'APPOINT-CEO', 'bad-objective'),
         )  # type: ignore[arg-type]
+
+    def test_flow01_root_task_reviewed_by_independent_reviewer(self):
+        # FLOW-01: the root task's report returns upward for review. The
+        # author (CEO, accountable for ROOT) cannot self-review; an
+        # explicitly named independent reviewer (CTO) reviews and the
+        # accountable CEO then accepts.
+        self.evidence_report('CEO', 'ROOT', 'R-ROOT')
+        self.denies(
+            'CONFLICT_SAME_AGENT_IDENTITY',
+            lambda: self.w.begin_review(self.ceo, 'R-ROOT', 1, 'begin-root-self'),
+        )
+        cto = self.actors['CTO']
+        self.w.begin_review(cto, 'R-ROOT', 1, 'begin-root-cto', reviewer_appointment_id='APPOINT-CTO')
+        self.w.review_report(cto, 'R-ROOT', 1, 'REV-ROOT', 'accepted', 'Checked', 'review-root')
+        revision = self.store.task(self.ceo, 'ROOT')['revision']
+        accepted = self.w.accept_task(self.ceo, 'ROOT', revision, 'accept-root')
+        self.assertEqual(accepted['state'], 'accepted')
+
+    def test_flow02_independent_qa_rejects_then_repair(self):
+        # FLOW-02: independent QA (MANAGER, not the parent accountable CEO)
+        # rejects the developer report; parent stays unaccepted; a repaired
+        # immutable v2 is then accepted through the same QA reviewer.
+        self.delegate('CEO', 'CTO', 'ROOT', 'CTO-TASK')
+        self.evidence_report('CTO', 'CTO-TASK', 'R-CTO')
+        qa = self.actors['MANAGER']
+        self.w.begin_review(qa, 'R-CTO', 1, 'begin-qa', reviewer_appointment_id='APPOINT-MANAGER')
+        self.w.review_report(qa, 'R-CTO', 1, 'REV-QA', 'changes_requested', 'Failure found', 'review-qa-reject')
+        cto_task = self.store.task(self.actors['CTO'], 'CTO-TASK')
+        self.assertEqual(cto_task['state'], 'changes_requested')
+        root = self.store.task(self.ceo, 'ROOT')
+        self.assertNotEqual(root['state'], 'accepted')
+        self.w.resume_task(self.actors['CTO'], 'CTO-TASK', cto_task['revision'], 'resume-qa')
+        self.evidence_report('CTO', 'CTO-TASK', 'R-CTO', version=2)
+        self.w.begin_review(qa, 'R-CTO', 2, 'begin-qa-v2', reviewer_appointment_id='APPOINT-MANAGER')
+        self.w.review_report(qa, 'R-CTO', 2, 'REV-QA2', 'accepted', 'Fixed', 'review-qa-accept')
+        # Acceptance authority stays with the parent accountable (CEO);
+        # the QA reviewer only records the review decision.
+        revision = self.store.task(self.ceo, 'CTO-TASK')['revision']
+        self.w.accept_task(self.ceo, 'CTO-TASK', revision, 'accept-qa-repair')
+
+    def test_inv012_recipient_snapshot_survives_parent_reassignment(self):
+        # INV-012: recipient is frozen at submission. Reassigning the parent
+        # task's accountability afterwards must not move review rights.
+        self.delegate('CEO', 'CTO', 'ROOT', 'CTO-TASK')
+        self.evidence_report('CTO', 'CTO-TASK', 'R-CTO')
+        row = self.store.db.execute(
+            "SELECT recipient_appointment_id FROM reports WHERE company_id=? AND id='R-CTO'",
+            ('COMPANY-DEMO-001',),
+        ).fetchone()
+        self.assertEqual(row[0], 'APPOINT-CEO')
+        self.store.db.execute(
+            "UPDATE tasks SET accountable_appointment_id='APPOINT-CTO' WHERE company_id=? AND id='ROOT'",
+            ('COMPANY-DEMO-001',),
+        )
+        self.denies(
+            'AUTH_NOT_REPORT_REVIEWER',
+            lambda: self.w.begin_review(self.actors['CTO'], 'R-CTO', 1, 'begin-new-parent'),
+        )
+        started = self.w.begin_review(self.ceo, 'R-CTO', 1, 'begin-snapshot')
+        self.assertEqual(started['state'], 'under_review')
+
+    def test_audit_actor_refs_use_canonical_kind_format(self):
+        import re as _re
+
+        self.delegate('CEO', 'CTO', 'ROOT', 'CTO-TASK')
+        refs = {r[0] for r in self.store.db.execute('SELECT DISTINCT actor_ref FROM audit_events')}
+        pattern = _re.compile(r'^(agent|human|system_service):[^@\s]+(@\S+)?$')
+        for ref in refs:
+            self.assertRegex(ref, pattern)
+        self.assertTrue(any(ref.startswith('agent:AGT-CEO@') for ref in refs))
 
 
 if __name__ == '__main__':

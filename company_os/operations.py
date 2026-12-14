@@ -383,7 +383,7 @@ class ExternalOperationManager:
                 now,
             ),
         )
-        actor_ref = f'agent:{actor.agent_id}@{actor.appointment_id}'
+        actor_ref = actor.actor_ref()
         self._transition(
             company,
             attempt_id,
@@ -458,7 +458,7 @@ class ExternalOperationManager:
         )
         if cursor.rowcount != 1:
             raise DomainError('OPERATION_ATTEMPT_STALE')
-        actor_ref = f'agent:{actor.agent_id}@{actor.appointment_id}'
+        actor_ref = actor.actor_ref()
         self._transition(
             company, attempt_id, 'authorized', 'dispatched', actor_ref, {'adapter_ref': call['adapter_ref']}
         )
@@ -497,7 +497,7 @@ class ExternalOperationManager:
         if attempt is None:
             raise DomainError('REFERENCE_ATTEMPT_NOT_FOUND')
         if attempt['state'] == 'unknown':
-            actor_ref = f'agent:{actor.agent_id}@{actor.appointment_id}'
+            actor_ref = actor.actor_ref()
             self._transition(company, attempt_id, 'unknown', 'reconciling', actor_ref, {'receipt': receipt_key})
         elif attempt['state'] != 'reconciling':
             raise DomainError('OPERATION_RECONCILE_NOT_ALLOWED')
@@ -533,7 +533,7 @@ class ExternalOperationManager:
         ).fetchone()
         if attempt is None or attempt['state'] != 'reconciling':
             raise DomainError('OPERATION_ATTEMPT_STALE')
-        actor_ref = f'agent:{actor.agent_id}@{actor.appointment_id}'
+        actor_ref = actor.actor_ref()
         if evidence is None or evidence['outcome'] == 'unknown':
             self._transition(
                 company, attempt_id, 'reconciling', 'unresolved', actor_ref, {'reason': 'no_settled_evidence'}
@@ -632,7 +632,7 @@ class ExternalOperationManager:
                 _now(),
             ),
         )
-        actor_ref = f'agent:{actor.agent_id}@{actor.appointment_id}'
+        actor_ref = actor.actor_ref()
         self.store.audit(
             company,
             'operation_attempt',
@@ -707,7 +707,7 @@ class ExternalOperationManager:
         )
         if cursor.rowcount != 1:
             raise DomainError('OPERATION_DECISION_NOT_PENDING')
-        actor_ref = f'agent:{actor.agent_id}@{actor.appointment_id}'
+        actor_ref = actor.actor_ref()
         self.store.audit(
             company,
             'operation_attempt',
@@ -794,7 +794,7 @@ class ExternalOperationManager:
         if row['state'] not in ('authorized', 'dispatched'):
             raise DomainError('OPERATION_RECOVER_NOT_ALLOWED')
         from_state = row['state']
-        actor_ref = f'agent:{actor.agent_id}@{actor.appointment_id}'
+        actor_ref = actor.actor_ref()
         if evidence is not None and evidence['outcome'] in ('succeeded', 'failed'):
             outcome = evidence['outcome']
             if row['adapter_ref'] is None:
