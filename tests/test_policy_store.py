@@ -1162,5 +1162,78 @@ class TwoPhaseRecoveryTests(unittest.TestCase):
         consumed=self.s.db.execute("SELECT consumed_by_attempt_id FROM operation_reconciliations WHERE id='DEC-1'").fetchone()['consumed_by_attempt_id']
         self.assertEqual(consumed,'ATT-2')
 
+    def test_expired_reissue_decision_does_not_deadlock_new_decide(self):
+        self.adapter.script('external.publish','unknown')
+        self._dispatch(self.payload,key='d1')
+        with self.s.tx():
+            self.manager.reconcile(self.actor,{'attempt_id':'ATT-1'},'rec-1')
+        # Insert an already-expired unconsumed reissue decision.
+        self.s.db.execute('''INSERT INTO operation_reconciliations
+            (company_id,id,attempt_id,decision,decided_by_appointment_id,
+             policy_version,expires_at,consumed_by_attempt_id,created_at)
+            VALUES (?,?,?,?,?,?,?,NULL,?)''',
+            ('C','DEC-EXP','ATT-1','reissue','APT','pol@1',
+             (NOW-timedelta(minutes=5)).isoformat(),NOW.isoformat()))
+        # Recording a fresh reissue decision must succeed instead of deadlocking.
+        with self.s.tx():
+            di=self.r.enforce(self.actor,'operation.decide',
+                {'attempt_id':'ATT-1','decision_id':'DEC-NEW','decision':'reissue',
+                 'expires_at':(NOW+timedelta(hours=1)).isoformat()})
+            out=self.manager.decide(self.actor,
+                {'attempt_id':'ATT-1','decision_id':'DEC-NEW','decision':'reissue',
+                 'expires_at':(NOW+timedelta(hours=1)).isoformat()},di,'dec-new')
+        self.assertEqual(out['decision_id'],'DEC-NEW')
+
+    def test_reissue_rejects_decision_from_stale_policy_version(self):
+        self.adapter.script('external.publish','unknown')
+        self._dispatch(self.payload,key='d1')
+        with self.s.tx():
+            self.manager.reconcile(self.actor,{'attempt_id':'ATT-1'},'rec-1')
+        with self.s.tx():
+            di=self.r.enforce(self.actor,'operation.decide',
+                {'attempt_id':'ATT-1','decision_id':'DEC-V1','decision':'reissue',
+                 'expires_at':(NOW+timedelta(hours=1)).isoformat()})
+            self.manager.decide(self.actor,
+                {'attempt_id':'ATT-1','decision_id':'DEC-V1','decision':'reissue',
+                 'expires_at':(NOW+timedelta(hours=1)).isoformat()},di,'dec-v1')
+        # Activate a new policy version pol@2 and copy rules/grants to it.
+        d=self.s.db
+        d.execute("UPDATE company_policy_versions SET active=0 WHERE company_id='C' AND version='pol@1'")
+        d.execute('INSERT INTO company_policy_versions VALUES (?,?,?)',('C','pol@2',1))
+        for row in d.execute("SELECT action,rule_json,fixed_cost_units FROM company_policy_rules WHERE company_id='C' AND version='pol@1'").fetchall():
+            d.execute('INSERT INTO company_policy_rules VALUES (?,?,?,?,?)',
+                      ('C','pol@2',row['action'],row['rule_json'],row['fixed_cost_units']))
+        d.execute('INSERT INTO policy_grants VALUES (?,?,?,?,?,?,?,?,?)',
+                  ('C','G-REI-V2','APT',None,'operation.reissue','external.publish@external:publish',
+                   (NOW+timedelta(hours=1)).isoformat(),5,1))
+        reissue_payload={'attempt_id':'ATT-1','decision_id':'DEC-V1',
+                         'new_attempt_id':'ATT-2','target_action':'external.publish',
+                         'target_resource':'external:publish','target_payload':{'note':'x'}}
+        with self.s.tx():
+            ri=self.r.enforce(self.actor,'operation.reissue',reissue_payload)
+            with self.assertRaises(DomainError) as caught:
+                self.manager.reissue(self.actor,reissue_payload,ri,'rei-v2')
+        self.assertEqual(caught.exception.code,'OPERATION_DECISION_POLICY_CHANGED')
+
+    def test_recover_persists_adapter_ref_on_unknown_for_later_reconcile(self):
+        self.adapter.script('external.publish','crash')
+        with self.s.tx():
+            info=self.r.enforce(self.actor,'operation.dispatch',self.payload)
+            self.manager.authorize_dispatch(self.actor,self.payload,info,'d-c')
+        with self.assertRaises(RuntimeError):
+            self.manager.execute_effect(self.actor,self.payload,info)
+        # Crash recorded adapter_ref with outcome 'unknown'; recover must persist
+        # adapter_ref so a later reconcile can query the provider and settle!
+        result=self._recover('ATT-1')
+        self.assertEqual(result['state'],'unknown')
+        row=self.s.db.execute(
+            "SELECT adapter_ref FROM operation_attempts WHERE company_id='C' AND id='ATT-1'"
+        ).fetchone()
+        self.assertIsNotNone(row['adapter_ref'])
+        self.adapter.script_status(row['adapter_ref'],'succeeded')
+        with self.s.tx():
+            rec=self.manager.reconcile(self.actor,{'attempt_id':'ATT-1'},'rec-after')
+        self.assertEqual(rec['state'],'succeeded')
+
 if __name__ == '__main__':
     unittest.main()

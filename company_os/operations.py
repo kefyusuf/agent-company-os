@@ -320,6 +320,12 @@ class ExternalOperationManager:
             (company, guard_key)).fetchone()
         if prior is not None:
             raise DomainError('OPERATION_UNRESOLVED_ATTEMPT_EXISTS')
+        preflight = getattr(self.adapter, 'preflight', None)
+        if callable(preflight):
+            try:
+                preflight(payload['target_action'])
+            except ValueError as exc:
+                raise DomainError(str(exc)) from exc
         transport_key = self.adapter.transport_key(attempt_id)
         now = _now()
         self.store.db.execute('''INSERT INTO operation_attempts
@@ -503,11 +509,13 @@ class ExternalOperationManager:
                    WHERE company_id=? AND attempt_id=? AND decision='abandon' ''',
                 (company, attempt_id)).fetchone() is not None:
             raise DomainError('OPERATION_ATTEMPT_ABANDONED')
-        if self.store.db.execute(
-                '''SELECT 1 FROM operation_reconciliations
-                   WHERE company_id=? AND attempt_id=? AND decision='reissue'
-                     AND consumed_by_attempt_id IS NULL''',
-                (company, attempt_id)).fetchone() is not None:
+        pending_rows = self.store.db.execute(
+            '''SELECT expires_at FROM operation_reconciliations
+               WHERE company_id=? AND attempt_id=? AND decision='reissue'
+                 AND consumed_by_attempt_id IS NULL''',
+            (company, attempt_id)).fetchall()
+        now_dt = datetime.now(timezone.utc)
+        if any(self._expiry(r['expires_at']) > now_dt for r in pending_rows):
             raise DomainError('OPERATION_DECISION_ALREADY_PENDING')
         decision_id = payload['decision_id']
         if self.store.db.execute(
@@ -566,13 +574,15 @@ class ExternalOperationManager:
             # a redispatch of this one, and must not consume this decision.
             raise DomainError('OPERATION_REISSUE_GUARD_MISMATCH')
         decision = self.store.db.execute(
-            '''SELECT attempt_id,decision,expires_at,consumed_by_attempt_id
+            '''SELECT attempt_id,decision,policy_version,expires_at,consumed_by_attempt_id
                FROM operation_reconciliations WHERE company_id=? AND id=?''',
             (company, decision_id)).fetchone()
         if (decision is None or decision['attempt_id'] != attempt_id
                 or decision['decision'] != 'reissue'
                 or decision['consumed_by_attempt_id'] is not None):
             raise DomainError('OPERATION_DECISION_NOT_PENDING')
+        if decision['policy_version'] != policy_info['policy_version']:
+            raise DomainError('OPERATION_DECISION_POLICY_CHANGED')
         if self._expiry(decision['expires_at']) <= datetime.now(timezone.utc):
             raise DomainError('OPERATION_DECISION_EXPIRED')
         cursor = self.store.db.execute(
@@ -656,6 +666,16 @@ class ExternalOperationManager:
             result_state = outcome
         else:
             # No settled evidence: the outcome is genuinely undetermined.
+            # Preserve any adapter_ref learned from recovery so a later
+            # reconcile() can still query the provider instead of skipping it.
+            if (evidence is not None and evidence.get('adapter_ref') is not None
+                    and row['adapter_ref'] is None):
+                self.store.db.execute(
+                    '''UPDATE operation_attempts
+                       SET adapter_ref=?, evidence_ref=?, updated_at=?
+                       WHERE company_id=? AND id=?''',
+                    (evidence['adapter_ref'], 'evidence:' + evidence['adapter_ref'],
+                     _now(), company, attempt_id))
             self._transition(company, attempt_id, row['state'], 'unknown',
                              actor_ref, {'reason': 'no_settled_evidence'})
             result_state = 'unknown'

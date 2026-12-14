@@ -338,6 +338,23 @@ class TransportContractTests(unittest.TestCase):
         self.assertEqual(str(caught.exception), 'TRANSPORT_CREDENTIAL_UNAVAILABLE')
         self.assertEqual(self.provider.post_count, 0)
 
+    def test_status_for_transport_recovers_after_restart_without_memory_history(self):
+        self.provider.behaviors['/provider/publish'] = 'flaky'
+        tkey = self._transport_key()
+        first = self.transport.dispatch({
+            'action': 'external.publish', 'attempt_id': 'ATT-1',
+            'resource_id': 'external:publish', 'payload_digest': 'sha256:x',
+            'transport_key': tkey})
+        self.assertEqual(first['outcome'], 'unknown')
+        # Simulate process restart: a fresh transport instance with empty _history
+        # must still be able to query the provider by transport_key.
+        fresh = ExternalHttpTransport(
+            endpoints={'external.publish': self.provider.url('publish')},
+            allowed_origins={'127.0.0.1:%d' % self.provider.port},
+            credential_resolver=lambda url: SECRET)
+        evidence = fresh.status_for_transport(tkey)
+        self.assertIsNotNone(evidence)
+        self.assertEqual(evidence['outcome'], 'succeeded')
     def test_ambient_proxy_env_ignored(self):
         proxy = FakeProviderServer()
         try:

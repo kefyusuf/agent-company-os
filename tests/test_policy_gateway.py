@@ -17,6 +17,7 @@ from company_os.gateway import (CommandGateway, FixtureSessionHost, PolicyComman
 from company_os.operations import ExternalOperationManager, ScriptedExternalAdapter
 from company_os.policy_store import SQLitePolicyResolver
 from company_os.store import canonical
+from company_os.transport import ExternalHttpTransport
 
 
 class PolicyGatewayTests(unittest.TestCase):
@@ -820,6 +821,51 @@ class PolicyGatewayTests(unittest.TestCase):
             gateway.execute(self.ceo,cmd)
         self.assert_denied('CONFLICT_ATTEMPT_EXISTS',lambda:gateway.execute(self.ceo,cmd))
 
+    def test_operation_payload_rejects_crlf_and_empty_tokens(self):
+        adapter=ScriptedExternalAdapter()
+        gateway=self._decision_gateway(adapter)
+        for bad_id in ('', 'ATT\r\nX-Injected: 1', 'ATT 1'):
+            bad_cmd=self.cmd('operation.dispatch',
+                {'attempt_id':bad_id,'target_action':'external.demo',
+                 'target_resource':'external:demo','target_payload':{'x':1}},key='op-bad')
+            self.assert_denied('SCHEMA_INVALID_PAYLOAD',lambda c=bad_cmd:gateway.execute(self.ceo,c))
+        self.assertEqual(self.store.db.execute(
+            'SELECT count(*) FROM operation_attempts').fetchone()[0],0)
+
+    def test_pre_network_transport_denial_rolls_back_phase1_and_audits(self):
+        # An endpoint/credential denial must fail BEFORE Phase 1 commits so no
+        # attempt wedges in `authorized`, no budget locks, and denial is audited.
+        transport=ExternalHttpTransport(
+            endpoints={'external.demo':'https://provider.example.com/demo'},
+            allowed_origins={'provider.example.com'},
+            credential_resolver=lambda url: None)
+        gateway=self._decision_gateway(transport)
+        self.assert_denied('TRANSPORT_CREDENTIAL_UNAVAILABLE',
+            lambda:gateway.execute(self.ceo,self._dispatch_cmd('ATT-PRE','op-pre')))
+        self.assertEqual(self.store.db.execute(
+            'SELECT count(*) FROM operation_attempts').fetchone()[0],0)
+        self.assertEqual(self.store.db.execute(
+            'SELECT remaining_units FROM policy_budgets WHERE company_id=?',
+            ('C-A',)).fetchone()['remaining_units'],10)
+        denied=self.store.db.execute(
+            "SELECT count(*) FROM audit_events WHERE event_type='command.denied'").fetchone()[0]
+        self.assertGreaterEqual(denied,1)
+
+    def test_recover_allowed_when_company_paused(self):
+        adapter=ScriptedExternalAdapter()
+        adapter.script('external.demo','crash')
+        gateway=self._decision_gateway(adapter)
+        self.set_rule('operation.recover',role='core.ceo@1',task_required=False,
+                      states=[],capabilities=['cap.planning'],
+                      company_states=['active','paused'])
+        with self.assertRaises(RuntimeError):
+            gateway.execute(self.ceo,self._dispatch_cmd('ATT-RP','op-rp'))
+        evidence=adapter.status_for_transport('IDEM-ATT-RP')
+        adapter.script_status(evidence['adapter_ref'],'succeeded')
+        self.store.db.execute("UPDATE companies SET state='paused' WHERE id='C-A'")
+        recover_cmd=self.cmd('operation.recover',{'attempt_id':'ATT-RP'},key='rcv-p')
+        result=gateway.execute(self.ceo,recover_cmd)
+        self.assertEqual(result,{'attempt_id':'ATT-RP','state':'succeeded','recovered':True})
     def test_dispatch_grant_bound_to_target_action_denies_confused_deputy(self):
         adapter=ScriptedExternalAdapter()
         adapter.script('external.privileged','succeeded')
