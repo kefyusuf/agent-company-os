@@ -24,6 +24,19 @@ Repository = "https://github.com/kefyusuf/agent-company-os"
 "Project Status Ledger" = "https://github.com/kefyusuf/agent-company-os/blob/main/docs/PROJECT_STATUS.md"
 "Security Policy" = "https://github.com/kefyusuf/agent-company-os/blob/main/SECURITY.md"
 
+# PEP 735 dev dependency group: CI tooling only (runtime stays
+# standard-library-only). requirements-ci.txt locks this group's full
+# transitive closure with hashes for `pip install --require-hashes`;
+# Dependabot's pip ecosystem watches that file.
+[dependency-groups]
+dev = [
+  "ruff==0.17.5",
+  "coverage==7.17.3",
+  "mypy==2.4.1",
+  "pip-audit==2.10.1",
+  "bandit==1.9.4",
+]
+
 [tool.setuptools]
 packages = ["company_os"]
 

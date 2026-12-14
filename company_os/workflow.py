@@ -123,7 +123,7 @@ class Workflows:
         if table not in {'tasks', 'appointments', 'delegations', 'reports', 'evidence'}:
             raise AssertionError('unknown table')
         return self.s.db.execute(
-            f'SELECT * FROM {table} WHERE company_id=? AND id=?',  # noqa: S608 - table is allowlist-checked above, values are bound parameters
+            f'SELECT * FROM {table} WHERE company_id=? AND id=?',  # noqa: S608 - table is allowlist-checked above, values are bound parameters  # nosec B608
             (company, item_id),
         ).fetchone()
 
