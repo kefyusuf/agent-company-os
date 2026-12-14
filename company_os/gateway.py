@@ -208,6 +208,13 @@ class CommandGateway:
             raise DomainError('SCHEMA_INVALID_PAYLOAD')
         if any(type(payload[k]) is not t for k, t in spec.items()):
             raise DomainError('SCHEMA_INVALID_PAYLOAD')
+        for token_key in ('attempt_id', 'new_attempt_id', 'decision_id',
+                          'target_action', 'target_resource'):
+            if token_key in payload:
+                val = payload[token_key]
+                if (not val or any(ord(c) < 32 or ord(c) >= 127 or c.isspace()
+                                   for c in val)):
+                    raise DomainError('SCHEMA_INVALID_PAYLOAD')
         for name in ('evidence_ids', 'source_reports'):
             if name not in payload:
                 continue
@@ -254,7 +261,8 @@ class CommandGateway:
                 # without creating new effects; the policy layer remains the
                 # authority (its rules may allow `paused`, and the evaluator
                 # invariant never allows `suspended`/`archived`).
-                if (action not in ('report.sources', 'operation.reconcile')
+                if (action not in ('report.sources', 'operation.reconcile',
+                                   'operation.recover')
                         and state['state'] != 'active'):
                     raise DomainError('AUTH_COMPANY_NOT_ACTIVE')
                 if action == 'task.create':

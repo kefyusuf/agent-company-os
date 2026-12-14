@@ -221,6 +221,13 @@ class ExternalHttpTransport:
             raise ValueError('TRANSPORT_CREDENTIAL_UNAVAILABLE')
         return credential
 
+    def preflight(self, action: str) -> None:
+        """Validate endpoint allowlist, scheme, credential and DNS pre-Phase-1
+        so static boundary violations fail before committing an attempt."""
+        url = self._endpoint(action)
+        self._credential(url)
+        self._validated_address(url)
+
     def dispatch(self, attempt: dict) -> dict:
         """POST one attempt to its allowlisted endpoint; never raises for
         provider outcomes — only boundary violations raise (pre-network)."""
@@ -265,10 +272,42 @@ class ExternalHttpTransport:
 
     def _lookup(self, record_ref: str, by: str) -> dict | None:
         entry = next((h for h in self._history if h[by] == record_ref), None)
-        if entry is None:
-            return None
-        outcome = self._query_provider(entry['endpoint'], entry['transport_key'])
-        return {'outcome': outcome, 'adapter_ref': entry['adapter_ref']}
+        if entry is not None:
+            outcome = self._query_provider(entry['endpoint'], entry['transport_key'])
+            return {'outcome': outcome, 'adapter_ref': entry['adapter_ref']}
+        if by == 'transport_key':
+            # Post-restart recovery: query configured allowlisted endpoints
+            # directly when in-memory history is absent.
+            seen: set[str] = set()
+            for url in self.endpoints.values():
+                if url in seen:
+                    continue
+                seen.add(url)
+                outcome_opt = self._query_provider_if_present(url, record_ref)
+                if outcome_opt is not None:
+                    return {'outcome': outcome_opt,
+                            'adapter_ref': 'HTTP-RECOVERED-' + record_ref}
+        return None
+
+    def _query_provider_if_present(self, url: str,
+                                   transport_key: str) -> str | None:
+        request = urllib.request.Request(
+            url, method='GET', headers={'X-Idempotency-Key': transport_key})
+        try:
+            with self._open_pinned(url, request) as resp:
+                data = json.loads(resp.read().decode('utf-8'))
+                if not isinstance(data, dict):
+                    return 'unknown'
+                outcome = data.get('outcome')
+                return outcome if outcome in ('succeeded', 'failed', 'unknown') \
+                    else 'unknown'
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                return None
+            return 'unknown'
+        except (urllib.error.URLError, TimeoutError,
+                ConnectionError, OSError, ValueError):
+            return 'unknown'
 
     def _query_provider(self, url: str, transport_key: str) -> str:
         """Status query against the provider; failures stay 'unknown' (G-T5)."""
