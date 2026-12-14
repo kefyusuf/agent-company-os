@@ -171,12 +171,17 @@ class ExternalHttpTransport:
                  allowed_origins: frozenset[str] | set[str],
                  credential_resolver: Callable[[str], str | None],
                  timeout_seconds: float = 5.0,
-                 resolver: Callable[[str], list[str]] | None = None):
+                 resolver: Callable[[str], list[str]] | None = None,
+                 allowed_resources: dict[str, frozenset[str] | set[str]] | None = None):
         self.endpoints = dict(endpoints)
         self.allowed_origins = frozenset(allowed_origins)
         self.credential_resolver = credential_resolver
         self.timeout_seconds = timeout_seconds
         self.resolver = resolver or _default_resolver
+        self.allowed_resources = (
+            {k: frozenset(v) for k, v in allowed_resources.items()}
+            if allowed_resources is not None else None
+        )
         self._history: list[dict] = []
 
     def _validated_address(self, url: str) -> str | None:
@@ -242,6 +247,10 @@ class ExternalHttpTransport:
     def dispatch(self, attempt: dict) -> dict:
         """POST one attempt to its allowlisted endpoint; never raises for
         provider outcomes — only boundary violations raise (pre-network)."""
+        if self.allowed_resources is not None:
+            permitted = self.allowed_resources.get(attempt['action'], frozenset())
+            if attempt.get('resource_id') not in permitted:
+                raise ValueError('TRANSPORT_RESOURCE_NOT_ALLOWED')
         url = self._endpoint(attempt['action'])
         credential = self._credential(url)
         transport_key = attempt['transport_key']

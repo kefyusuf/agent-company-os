@@ -41,6 +41,7 @@ CREATE TABLE IF NOT EXISTS operation_attempts (
     company_id TEXT NOT NULL REFERENCES companies(id),
     id TEXT NOT NULL,
     action TEXT NOT NULL,
+    target_action TEXT NOT NULL,
     resource_id TEXT NOT NULL,
     payload_sha256 TEXT NOT NULL,
     state TEXT NOT NULL CHECK(state IN
@@ -69,6 +70,7 @@ BEFORE UPDATE ON operation_attempts
 BEGIN
     SELECT RAISE(ABORT,'IMMUTABLE_ATTEMPT_BINDING')
     WHERE NEW.action IS NOT OLD.action
+       OR NEW.target_action IS NOT OLD.target_action
        OR NEW.resource_id IS NOT OLD.resource_id
        OR NEW.payload_sha256 IS NOT OLD.payload_sha256
        OR NEW.policy_version IS NOT OLD.policy_version
@@ -271,7 +273,8 @@ class ExternalOperationManager:
                          'operation.' + new, actor_ref, {'from': old, **metadata})
 
     def authorize_dispatch(self, actor: Actor, payload: dict, policy_info: dict,
-                           receipt_key: str) -> str:
+                           receipt_key: str, *,
+                           command_action: str = 'operation.dispatch') -> str:
         """T-PR1 phase 1: authorize one attempt and commit it with the caller.
 
         Runs all guards (duplicate id, mid-flight, FIX-10), inserts the attempt
@@ -320,19 +323,21 @@ class ExternalOperationManager:
         transport_key = self.adapter.transport_key(attempt_id)
         now = _now()
         self.store.db.execute('''INSERT INTO operation_attempts
-            (company_id,id,action,resource_id,payload_sha256,state,
+            (company_id,id,action,target_action,resource_id,payload_sha256,state,
              attempted_by_appointment_id,policy_version,rule_digest,
              consumed_approval_id,reserved_cost_units,guard_key,transport_key,
              adapter_ref,evidence_ref,created_at,updated_at)
-            VALUES (?,?,?,?,?,'planned',?,?,?,?,?,?,?,NULL,NULL,?,?)''',
-            (company, attempt_id, 'operation.dispatch', payload['target_resource'],
-             intent, actor.appointment_id, policy_info['policy_version'],
-             policy_info['rule_digest'], policy_info.get('approval_id'),
+            VALUES (?,?,?,?,?,?,'planned',?,?,?,?,?,?,?,NULL,NULL,?,?)''',
+            (company, attempt_id, command_action, payload['target_action'],
+             payload['target_resource'], intent, actor.appointment_id,
+             policy_info['policy_version'], policy_info['rule_digest'],
+             policy_info.get('approval_id'),
              policy_info['reserved_cost_units'], guard_key, transport_key,
              now, now))
         actor_ref = f'agent:{actor.agent_id}@{actor.appointment_id}'
         self._transition(company, attempt_id, 'planned', 'authorized', actor_ref,
-                         {'resource_id': payload['target_resource'],
+                         {'target_action': payload['target_action'],
+                          'resource_id': payload['target_resource'],
                           'policy_version': policy_info['policy_version'],
                           'transport_key': transport_key})
         return transport_key
@@ -353,15 +358,18 @@ class ExternalOperationManager:
         company = actor.company_id
         attempt_id = payload['attempt_id']
         row = self.store.db.execute(
-            '''SELECT transport_key FROM operation_attempts
-               WHERE company_id=? AND id=?''',
+            '''SELECT target_action,resource_id,transport_key
+               FROM operation_attempts WHERE company_id=? AND id=?''',
             (company, attempt_id)).fetchone()
         if row is None or row['transport_key'] is None:
             raise DomainError('REFERENCE_ATTEMPT_NOT_FOUND')
+        if (row['target_action'] != payload['target_action']
+                or row['resource_id'] != payload['target_resource']):
+            raise DomainError('OPERATION_ATTEMPT_STALE')
         return self.adapter.dispatch({
-            'action': payload['target_action'],
+            'action': row['target_action'],
             'attempt_id': attempt_id,
-            'resource_id': payload['target_resource'],
+            'resource_id': row['resource_id'],
             'payload_digest': policy_info['intent'],
             'transport_key': row['transport_key'],
         })
@@ -587,7 +595,8 @@ class ExternalOperationManager:
                        'target_action': payload['target_action'],
                        'target_resource': payload['target_resource'],
                        'target_payload': payload['target_payload']}
-        self.authorize_dispatch(actor, new_payload, policy_info, receipt_key)
+        self.authorize_dispatch(actor, new_payload, policy_info, receipt_key,
+                                command_action='operation.reissue')
         return {'reissued_to': new_attempt_id, 'decision_id': decision_id}
 
     def recover(self, actor: Actor, payload: dict, receipt_key: str) -> dict:
