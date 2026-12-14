@@ -152,7 +152,8 @@ CREATE TABLE IF NOT EXISTS report_contributor_lineage (
     report_id TEXT NOT NULL, report_version INTEGER NOT NULL,
     contributor_agent_id TEXT NOT NULL,
     contribution_kind TEXT NOT NULL
-      CHECK(contribution_kind IN ('author','delegator','implementer')),
+      CHECK(contribution_kind IN
+        ('author','delegator','implementer','evidence_creator','source_contributor')),
     attested_by_appointment_id TEXT NOT NULL,
     recorded_at TEXT NOT NULL,
     PRIMARY KEY(company_id,report_id,report_version,contributor_agent_id),
@@ -319,11 +320,32 @@ class SQLitePolicyResolver:
           WHERE company_id=? AND task_id IS ? AND action=? AND resource_id=?
             AND payload_sha256=? AND target_revision=? AND policy_version=?''',
             (company,task_id,action,resource_id,payload_digest,target_revision,version)).fetchall()
-        if len(rows)>1:
-            raise DomainError('POLICY_AMBIGUOUS_APPROVAL')
         if not rows:
             return None
-        a=rows[0]
+        # Fail-closed precedence: any denied/revoked approval blocks the intent.
+        rejected=[r for r in rows if r['status'] in ('denied','revoked')]
+        if rejected:
+            a=rejected[0]
+        else:
+            # Ignore expired/consumed historical rows when checking for a unique
+            # active approval, so re-issuing after expiry does not self-DoS.
+            now_dt=datetime.now(timezone.utc)
+            active=[]
+            for r in rows:
+                if r['status'] in ('expired','consumed'):
+                    continue
+                exp=_timestamp(r['expires_at'])
+                if exp is None:
+                    raise DomainError('POLICY_INVALID_SNAPSHOT_TIME')
+                if r['status']=='approved' and exp<=now_dt:
+                    continue
+                active.append(r)
+            if not active:
+                a=rows[0]
+            elif len(active)>1:
+                raise DomainError('POLICY_AMBIGUOUS_APPROVAL')
+            else:
+                a=active[0]
         approval_expires=_timestamp(a['expires_at'])
         if approval_expires is None:
             # The schema declares expires_at NOT NULL; fail closed rather than
@@ -434,21 +456,6 @@ class SQLitePolicyResolver:
              WHERE company_id=?''',(actor.company_id,)).fetchone()
         cost=costs[action]
         reserved_cost=0
-        if cost!=0 and replay_receipt is None:
-            # Reserve atomically inside the command transaction; a downstream
-            # failure rolls the reservation back (automatic refund). A cached
-            # replay never re-reserves and never re-charges the company pool.
-            if budget is None:
-                raise DomainError('BUDGET_NO_ROW')
-            if budget['remaining_units'] < cost:
-                raise DomainError('BUDGET_EXCEEDED')
-            cursor=self.store.db.execute('''UPDATE policy_budgets
-                SET remaining_units=remaining_units-?
-                WHERE company_id=? AND remaining_units>=?''',
-                (cost,actor.company_id,cost))
-            if cursor.rowcount!=1:
-                raise DomainError('BUDGET_EXCEEDED')
-            reserved_cost=cost
         intent='sha256:'+hashlib.sha256(canonical({
             'company_id':actor.company_id,'action':action,'task_id':task_id,
             'resource':resource_id,'payload':payload
@@ -522,9 +529,23 @@ class SQLitePolicyResolver:
                 approval,approval_id=found
         outcome=PolicyEvaluator(book).evaluate(ctx,grant,approval)
         if outcome.decision is Decision.DENY:
+            if outcome.reason=='BUDGET_EXCEEDED' and cost>0 and budget is None:
+                raise DomainError('BUDGET_NO_ROW')
             raise DomainError(outcome.reason)
         if outcome.decision is Decision.APPROVAL_REQUIRED:
             raise DomainError(outcome.reason)
+        if cost!=0 and replay_receipt is None:
+            # Reserve atomically ONLY after PolicyEvaluator returns PERMIT,
+            # preventing budget/existence oracles for unauthorized callers.
+            if budget is None:
+                raise DomainError('BUDGET_NO_ROW')
+            cursor=self.store.db.execute('''UPDATE policy_budgets
+                SET remaining_units=remaining_units-?
+                WHERE company_id=? AND remaining_units>=?''',
+                (cost,actor.company_id,cost))
+            if cursor.rowcount!=1:
+                raise DomainError('BUDGET_EXCEEDED')
+            reserved_cost=cost
         # This policy decision is part of the same SQLite transaction as the
         # domain mutation. A downstream guard failure rolls it back; the gateway
         # records the denial in a separate minimal audit event instead.
@@ -616,7 +637,11 @@ class SQLitePolicyResolver:
             raise DomainError('REFERENCE_REPORT_NOT_FOUND')
         entries={report['author_agent_id']:'author'}
         task_id=report['task_id']
+        visited: set[str] = set()
         while task_id is not None:
+            if task_id in visited:
+                raise DomainError('SCHEMA_CYCLE_DETECTED')
+            visited.add(task_id)
             link=self.store.db.execute('''SELECT parent_task_id,
                 offered_by_appointment_id,target_appointment_id
                 FROM delegations WHERE company_id=? AND child_task_id=?''',
@@ -632,6 +657,26 @@ class SQLitePolicyResolver:
                 if row is not None and row['agent_id'] not in entries:
                     entries[row['agent_id']]=kind
             task_id=link['parent_task_id']
+        # Include creators of linked report_evidence and transitive contributors
+        # of linked report_sources so dual-appointment agents cannot bypass SoD.
+        for row in self.store.db.execute('''SELECT a.agent_id
+                FROM report_evidence re
+                JOIN evidence e ON e.company_id=re.company_id AND e.id=re.evidence_id
+                JOIN appointments a ON a.company_id=e.company_id AND a.id=e.created_by_appointment_id
+                WHERE re.company_id=? AND re.report_id=? AND re.report_version=?''',
+                (actor.company_id,report_id,version)).fetchall():
+            if row['agent_id'] not in entries:
+                entries[row['agent_id']]='evidence_creator'
+        for row in self.store.db.execute('''SELECT l.contributor_agent_id
+                FROM report_sources rs
+                JOIN report_contributor_lineage l
+                  ON l.company_id=rs.company_id
+                 AND l.report_id=rs.source_report_id
+                 AND l.report_version=rs.source_report_version
+                WHERE rs.company_id=? AND rs.report_id=? AND rs.report_version=?''',
+                (actor.company_id,report_id,version)).fetchall():
+            if row['contributor_agent_id'] not in entries:
+                entries[row['contributor_agent_id']]='source_contributor'
         recorded_at=datetime.now(timezone.utc).isoformat()
         for agent_id,kind in entries.items():
             self.store.db.execute('''INSERT INTO report_contributor_lineage
