@@ -40,10 +40,14 @@ CREATE TABLE IF NOT EXISTS reports (
   id TEXT NOT NULL, version INTEGER NOT NULL CHECK(version > 0),
   task_id TEXT NOT NULL, author_appointment_id TEXT NOT NULL,
   author_agent_id TEXT NOT NULL, content TEXT NOT NULL CHECK(length(content) > 0),
+  -- INV-012: the accountable recipient is snapshotted at submission time;
+  -- later re-parenting/reassignment never rewrites who must review.
+  recipient_appointment_id TEXT,
   PRIMARY KEY(company_id,id,version),
   FOREIGN KEY(company_id,task_id) REFERENCES tasks(company_id,id),
   FOREIGN KEY(company_id,author_appointment_id) REFERENCES appointments(company_id,id),
-  FOREIGN KEY(company_id,author_agent_id) REFERENCES agents(company_id,id)
+  FOREIGN KEY(company_id,author_agent_id) REFERENCES agents(company_id,id),
+  FOREIGN KEY(company_id,recipient_appointment_id) REFERENCES appointments(company_id,id)
 );
 CREATE TABLE IF NOT EXISTS report_evidence (
   company_id TEXT NOT NULL, report_id TEXT NOT NULL,
@@ -168,7 +172,7 @@ class Workflows:
         )
         if cursor.rowcount != 1:
             raise DomainError('STALE_REVISION')
-        self.s.audit(c, 'task', task['id'], event, f'{actor.agent_id}@{actor.appointment_id}', metadata or {})
+        self.s.audit(c, 'task', task['id'], event, actor.actor_ref(), metadata or {})
         return {'id': task['id'], 'state': state, 'revision': task['revision'] + 1, 'company_id': c}
 
     def start_task(self, actor: Actor, task_id: str, expected_revision: int, key: str) -> dict:
@@ -267,7 +271,7 @@ class Workflows:
                 'delegation',
                 offer_id,
                 'delegation.offered',
-                f'{actor.agent_id}@{actor.appointment_id}',
+                actor.actor_ref(),
                 {'parent': parent_task_id, 'target_appointment': target_appointment_id},
             )
             return result
@@ -329,7 +333,7 @@ class Workflows:
                 'task',
                 offer['child_task_id'],
                 'task.created_from_delegation',
-                f'{actor.agent_id}@{actor.appointment_id}',
+                actor.actor_ref(),
                 {'parent': offer['parent_task_id'], 'delegation': offer_id},
             )
             self.s.audit(
@@ -337,7 +341,7 @@ class Workflows:
                 'delegation',
                 offer_id,
                 'delegation.accepted',
-                f'{actor.agent_id}@{actor.appointment_id}',
+                actor.actor_ref(),
                 {'child': offer['child_task_id']},
             )
             return {
@@ -377,7 +381,7 @@ class Workflows:
                 'evidence',
                 evidence_id,
                 'evidence.referenced',
-                f'{actor.agent_id}@{actor.appointment_id}',
+                actor.actor_ref(),
                 {'task': task_id, 'source': source_ref},
             )
             return {'id': evidence_id, 'task_id': task_id}
@@ -459,9 +463,22 @@ class Workflows:
                 ).fetchone()
                 if not approved:
                     raise DomainError('STATE_SOURCE_REPORT_NOT_ACCEPTED')
+            parent = self._row('tasks', actor.company_id, task['parent_id']) if task['parent_id'] is not None else None
+            recipient = (
+                parent['accountable_appointment_id'] if parent is not None else task['accountable_appointment_id']
+            )
             self.s.db.execute(
-                '''INSERT INTO reports VALUES(?,?,?,?,?,?,?)''',
-                (actor.company_id, report_id, version, task_id, actor.appointment_id, actor.agent_id, content),
+                '''INSERT INTO reports VALUES(?,?,?,?,?,?,?,?)''',
+                (
+                    actor.company_id,
+                    report_id,
+                    version,
+                    task_id,
+                    actor.appointment_id,
+                    actor.agent_id,
+                    content,
+                    recipient,
+                ),
             )
             for evidence_id in evidence_ids:
                 self.s.db.execute(
@@ -478,7 +495,7 @@ class Workflows:
                 'report',
                 report_id,
                 'report.submitted',
-                f'{actor.agent_id}@{actor.appointment_id}',
+                actor.actor_ref(),
                 {
                     'task': task_id,
                     'version': version,
@@ -491,11 +508,20 @@ class Workflows:
         return self._command(actor, key, 'SubmitReport', payload, act)
 
     def begin_review(
-        self, actor: Actor, report_id: str, version: int, key: str, *, expected_revision: int | None = None
+        self,
+        actor: Actor,
+        report_id: str,
+        version: int,
+        key: str,
+        *,
+        expected_revision: int | None = None,
+        reviewer_appointment_id: str | None = None,
     ) -> dict:
         payload = {'report': report_id, 'version': version}
         if expected_revision is not None:
             payload['expected_revision'] = expected_revision
+        if reviewer_appointment_id is not None:
+            payload['reviewer_appointment_id'] = reviewer_appointment_id
 
         def act() -> dict:
             report = self.s.db.execute(
@@ -509,11 +535,30 @@ class Workflows:
                 self._require_revision(task, expected_revision)
             if task['state'] != 'submitted':
                 raise DomainError('STATE_REVIEW_NOT_ALLOWED')
-            if task['parent_id'] is None:
-                raise DomainError('AUTH_OWNER_REVIEW_NOT_IMPLEMENTED')
-            parent = self._row('tasks', actor.company_id, task['parent_id'])
-            if parent is None or parent['accountable_appointment_id'] != actor.appointment_id:
-                raise DomainError('AUTH_NOT_REPORT_REVIEWER')
+            # FLOW-01/02 + INV-012: the reviewer is the recipient snapshotted
+            # at submission (parent accountable for child tasks, the task's
+            # own accountable/Owner for root tasks), unless an explicit
+            # independent reviewer appointment is named. Either way the
+            # acting appointment must be that reviewer — never the author.
+            if reviewer_appointment_id is not None:
+                reviewer = self._row('appointments', actor.company_id, reviewer_appointment_id)
+                if (
+                    reviewer is None
+                    or reviewer['status'] != 'active'
+                    or actor.appointment_id != reviewer_appointment_id
+                ):
+                    raise DomainError('AUTH_NOT_REPORT_REVIEWER')
+            else:
+                recipient = report['recipient_appointment_id']
+                if recipient is None:  # rows inserted before the snapshot existed
+                    parent = self._row('tasks', actor.company_id, task['parent_id'])
+                    recipient = (
+                        parent['accountable_appointment_id']
+                        if parent is not None
+                        else task['accountable_appointment_id']
+                    )
+                if actor.appointment_id != recipient:
+                    raise DomainError('AUTH_NOT_REPORT_REVIEWER')
             if report['author_agent_id'] == actor.agent_id:
                 raise DomainError('CONFLICT_SAME_AGENT_IDENTITY')
             try:
@@ -560,9 +605,12 @@ class Workflows:
             parent = self._row('tasks', actor.company_id, task['parent_id']) if task['parent_id'] else None
             reviewer = self._row('appointments', actor.company_id, context['reviewer_appointment_id'])
             mine = self._row('appointments', actor.company_id, actor.appointment_id)
+            accountable_ref = (
+                parent['accountable_appointment_id'] if parent is not None else task['accountable_appointment_id']
+            )
             allowed = (
                 actor.appointment_id == context['reviewer_appointment_id']
-                or (parent is not None and actor.appointment_id == parent['accountable_appointment_id'])
+                or actor.appointment_id == accountable_ref
                 or (
                     reviewer is not None
                     and reviewer['status'] != 'active'
@@ -617,11 +665,10 @@ class Workflows:
                 self._require_revision(task, expected_revision)
             if task['state'] != 'under_review':
                 raise DomainError('STATE_REVIEW_NOT_ALLOWED')
-            if task['parent_id'] is None:
-                raise DomainError('AUTH_OWNER_REVIEW_NOT_IMPLEMENTED')
-            parent = self._row('tasks', actor.company_id, task['parent_id'])
-            if parent is None or parent['accountable_appointment_id'] != actor.appointment_id:
-                raise DomainError('AUTH_NOT_REPORT_REVIEWER')
+            # Authority is the review_context opened by begin_review (which
+            # enforces the INV-012 snapshot recipient or an explicit
+            # independent reviewer, FLOW-01/02); no second dynamic parent
+            # lookup here — it would reject root tasks and QA reviewers.
             if report['author_agent_id'] == actor.agent_id:
                 raise DomainError('CONFLICT_SAME_AGENT_IDENTITY')
             context = self.s.db.execute(
@@ -662,7 +709,7 @@ class Workflows:
                 'review',
                 review_id,
                 'review.' + decision,
-                f'{actor.agent_id}@{actor.appointment_id}',
+                actor.actor_ref(),
                 {'report': report_id, 'version': version},
             )
             return {'id': review_id, 'decision': decision, 'task_id': task['id'], 'task_state': new_state}
@@ -675,10 +722,16 @@ class Workflows:
         def act() -> dict:
             task = self._task(actor, task_id, owner=False)
             self._require_revision(task, expected_revision)
-            if task['state'] != 'under_review' or task['parent_id'] is None:
+            if task['state'] != 'under_review':
                 raise DomainError('STATE_TASK_NOT_REVIEWABLE')
-            parent = self._row('tasks', actor.company_id, task['parent_id'])
-            if parent is None or parent['accountable_appointment_id'] != actor.appointment_id:
+            # Acceptance authority: the parent task's accountable appointment
+            # for child tasks; the task's own accountable (Owner/CEO seat)
+            # for root tasks (FLOW-01).
+            parent = self._row('tasks', actor.company_id, task['parent_id']) if task['parent_id'] else None
+            acceptor = (
+                parent['accountable_appointment_id'] if parent is not None else task['accountable_appointment_id']
+            )
+            if actor.appointment_id != acceptor:
                 raise DomainError('AUTH_NOT_REPORT_REVIEWER')
             pending = self.s.db.execute(
                 '''SELECT 1 FROM delegations
@@ -746,6 +799,7 @@ class Workflows:
         parent = self._row('tasks', actor.company_id, task['parent_id']) if task['parent_id'] else None
         if actor.appointment_id not in (
             report['author_appointment_id'],
+            report['recipient_appointment_id'],
             parent['accountable_appointment_id'] if parent else None,
         ):
             raise DomainError('AUTH_REPORT_SCOPE')

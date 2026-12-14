@@ -24,12 +24,15 @@ class CommandGatewayTests(unittest.TestCase):
         )
         with self.store.tx():
             self.store.db.execute("UPDATE companies SET state='active' WHERE id='COMPANY-A'")
-            self.store.audit('COMPANY-A', 'company', 'COMPANY-A', 'fixture.simulated_activation', 'system:fixture', {})
+            self.store.audit(
+                'COMPANY-A', 'company', 'COMPANY-A', 'fixture.simulated_activation', 'system_service:fixture', {}
+            )
         self.host = FixtureSessionHost()
         self.ceo = self.host.issue('COMPANY-A', 'AGT-CEO')
         self.cto = self.host.issue('COMPANY-A', 'AGT-CTO')
         self.backend = self.host.issue('COMPANY-A', 'AGT-BACK')
-        self.gateway = CommandGateway(self.store, self.host)
+        # Legacy M5.3-A fixture gateway: explicit unattested opt-out (#54 fail-closed default).
+        self.gateway = CommandGateway(self.store, self.host, allow_unattested_fixture=True)
 
     def tearDown(self):
         self.store.close()
@@ -479,6 +482,12 @@ class CommandGatewayTests(unittest.TestCase):
             self.store.db.execute("UPDATE companies SET state='paused' WHERE id='COMPANY-A'")
         r = self.gateway.execute(self.ceo, self.cmd('report.sources', {'report_id': 'REP', 'version': 1}, key='read'))
         self.assertEqual(r['evidence_ids'], ['EV'])
+
+    def test_base_gateway_without_resolver_fails_closed(self):
+        with self.assertRaises(ValueError):
+            CommandGateway(self.store, self.host)
+        explicit = CommandGateway(self.store, self.host, allow_unattested_fixture=True)
+        self.assertIsNotNone(explicit)
 
 
 if __name__ == '__main__':

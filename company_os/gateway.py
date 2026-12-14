@@ -30,6 +30,7 @@ if TYPE_CHECKING:
 class _Principal:
     company_id: str
     agent_id: str
+    kind: str = 'agent'
 
 
 class _Session:
@@ -95,15 +96,20 @@ class TrustedPrincipalHost:
     def _hash_credential(credential: str, salt: bytes) -> str:
         return hashlib.scrypt(credential.encode('utf-8'), salt=salt, n=2**14, r=8, p=1, dklen=32).hex()
 
-    def provision(self, principal_ref: str, company_id: str, agent_id: str, credential: str) -> None:
+    def provision(
+        self, principal_ref: str, company_id: str, agent_id: str, credential: str, kind: str = 'agent'
+    ) -> None:
         """Trusted out-of-band registration; never reachable from commands."""
         if any(type(v) is not str or not v for v in (principal_ref, company_id, agent_id, credential)):
             raise DomainError('AUTH_INVALID_PRINCIPAL_PROVISION')
         salt = secrets.token_bytes(16)
         digest = self._hash_credential(credential, salt)
+        if kind not in {'agent', 'human', 'system_service'}:
+            raise DomainError('AUTH_INVALID_PRINCIPAL_PROVISION')
         self._registry[principal_ref] = {
             'company_id': company_id,
             'agent_id': agent_id,
+            'kind': kind,
             'salt': salt,
             'digest': digest,
             'enabled': True,
@@ -132,7 +138,7 @@ class TrustedPrincipalHost:
         self._sessions[session] = (
             principal_ref,
             entry['generation'],
-            _Principal(entry['company_id'], entry['agent_id']),
+            _Principal(entry['company_id'], entry['agent_id'], entry.get('kind', 'agent')),
         )
         return session
 
@@ -209,11 +215,19 @@ class CommandGateway:
         *,
         policy_resolver: SQLitePolicyResolver | None = None,
         operations: ExternalOperationManager | None = None,
+        allow_unattested_fixture: bool = False,
     ):
+        # Fail-closed by default (#54): a gateway without a policy resolver
+        # would skip authorization entirely, so it requires an explicit
+        # test-only opt-out naming the legacy fixture mode.
+        if policy_resolver is None and not allow_unattested_fixture:
+            raise ValueError(
+                'CommandGateway requires a policy resolver; pass '
+                'allow_unattested_fixture=True only for legacy fixture tests'
+            )
         self._store = store
         self._host = host
         self._workflow = Workflows(store)
-        # Without a resolver this remains the legacy, local-only M5.3-A fixture.
         self._policy_resolver = policy_resolver
         self._operations = operations
 
@@ -234,6 +248,16 @@ class CommandGateway:
         if not isinstance(payload, dict):
             raise DomainError('SCHEMA_INVALID_COMMAND')
         optional: set[str] = {'evidence_ids', 'source_reports'} if action == 'report.submit' else set()
+        if action == 'report.begin_review':
+            optional = {'reviewer_appointment_id', 'expected_revision'}
+            if 'reviewer_appointment_id' in payload and (
+                type(payload['reviewer_appointment_id']) is not str or not payload['reviewer_appointment_id']
+            ):
+                raise DomainError('SCHEMA_INVALID_PAYLOAD')
+            if 'expected_revision' in payload and (
+                type(payload['expected_revision']) is not int or payload['expected_revision'] < 1
+            ):
+                raise DomainError('SCHEMA_INVALID_PAYLOAD')
         if not set(spec).issubset(payload) or set(payload) - set(spec) - optional:
             raise DomainError('SCHEMA_INVALID_PAYLOAD')
         if any(type(payload[k]) is not t for k, t in spec.items()):
@@ -287,7 +311,7 @@ class CommandGateway:
             # Domain functions create nested SAVEPOINTs through Store.tx().
             with self._store.tx():
                 company = principal.company_id
-                actor = Actor(company, principal.agent_id, command['appointment_id'])
+                actor = Actor(company, principal.agent_id, command['appointment_id'], principal.kind)
                 self._store.require_actor(actor, company)
                 state = self._store.db.execute('SELECT state FROM companies WHERE id=?', (company,)).fetchone()
                 if state is None:
@@ -440,7 +464,7 @@ class CommandGateway:
                         'command',
                         'denied',
                         'command.denied',
-                        f'agent:{principal.agent_id}',
+                        f'{principal.kind}:{principal.agent_id}',
                         {'action': action, 'code': exc.code},
                     )
             raise
@@ -485,7 +509,14 @@ class CommandGateway:
                 source_reports=refs,
             )
         if action == 'report.begin_review':
-            return w.begin_review(actor, p['report_id'], p['version'], key)
+            return w.begin_review(
+                actor,
+                p['report_id'],
+                p['version'],
+                key,
+                expected_revision=p.get('expected_revision'),
+                reviewer_appointment_id=p.get('reviewer_appointment_id'),
+            )
         if action == 'report.review':
             return w.review_report(actor, p['report_id'], p['version'], p['review_id'], p['decision'], p['reason'], key)
         if action == 'task.accept':
