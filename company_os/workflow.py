@@ -10,7 +10,7 @@ import re
 import sqlite3
 from typing import Callable
 
-from .store import Actor, DomainError, Store, canonical
+from .store import Actor, DomainError, Store, canonical, initialize_schema
 
 
 WORK_SCHEMA = """
@@ -18,7 +18,7 @@ CREATE TABLE IF NOT EXISTS delegations (
   company_id TEXT NOT NULL REFERENCES companies(id),
   id TEXT NOT NULL, parent_task_id TEXT NOT NULL,
   offered_by_appointment_id TEXT NOT NULL, target_appointment_id TEXT NOT NULL,
-  child_task_id TEXT NOT NULL, objective TEXT NOT NULL,
+  child_task_id TEXT NOT NULL, objective TEXT NOT NULL CHECK(length(objective) > 0),
   state TEXT NOT NULL DEFAULT 'offered' CHECK(state IN ('offered','accepted','declined','revoked')),
   revision INTEGER NOT NULL DEFAULT 1,
   PRIMARY KEY(company_id,id), UNIQUE(company_id,child_task_id),
@@ -29,7 +29,8 @@ CREATE TABLE IF NOT EXISTS delegations (
 CREATE TABLE IF NOT EXISTS evidence (
   company_id TEXT NOT NULL REFERENCES companies(id), id TEXT NOT NULL,
   task_id TEXT NOT NULL, created_by_appointment_id TEXT NOT NULL,
-  source_ref TEXT NOT NULL, content_sha256 TEXT NOT NULL,
+  source_ref TEXT NOT NULL CHECK(length(source_ref) > 0),
+  content_sha256 TEXT NOT NULL CHECK(length(content_sha256) > 0),
   PRIMARY KEY(company_id,id),
   FOREIGN KEY(company_id,task_id) REFERENCES tasks(company_id,id),
   FOREIGN KEY(company_id,created_by_appointment_id) REFERENCES appointments(company_id,id)
@@ -38,10 +39,11 @@ CREATE TABLE IF NOT EXISTS reports (
   company_id TEXT NOT NULL REFERENCES companies(id),
   id TEXT NOT NULL, version INTEGER NOT NULL CHECK(version > 0),
   task_id TEXT NOT NULL, author_appointment_id TEXT NOT NULL,
-  author_agent_id TEXT NOT NULL, content TEXT NOT NULL,
+  author_agent_id TEXT NOT NULL, content TEXT NOT NULL CHECK(length(content) > 0),
   PRIMARY KEY(company_id,id,version),
   FOREIGN KEY(company_id,task_id) REFERENCES tasks(company_id,id),
-  FOREIGN KEY(company_id,author_appointment_id) REFERENCES appointments(company_id,id)
+  FOREIGN KEY(company_id,author_appointment_id) REFERENCES appointments(company_id,id),
+  FOREIGN KEY(company_id,author_agent_id) REFERENCES agents(company_id,id)
 );
 CREATE TABLE IF NOT EXISTS report_evidence (
   company_id TEXT NOT NULL, report_id TEXT NOT NULL,
@@ -63,12 +65,17 @@ CREATE TABLE IF NOT EXISTS reviews (
   report_id TEXT NOT NULL, report_version INTEGER NOT NULL,
   reviewer_appointment_id TEXT NOT NULL, reviewer_agent_id TEXT NOT NULL,
   decision TEXT NOT NULL CHECK(decision IN ('accepted','changes_requested')),
-  reason TEXT NOT NULL,
+  reason TEXT NOT NULL CHECK(length(reason) > 0),
   PRIMARY KEY(company_id,id),
   UNIQUE(company_id,report_id,report_version),
   FOREIGN KEY(company_id,report_id,report_version) REFERENCES reports(company_id,id,version),
-  FOREIGN KEY(company_id,reviewer_appointment_id) REFERENCES appointments(company_id,id)
+  FOREIGN KEY(company_id,reviewer_appointment_id) REFERENCES appointments(company_id,id),
+  FOREIGN KEY(company_id,reviewer_agent_id) REFERENCES agents(company_id,id)
 );
+CREATE INDEX IF NOT EXISTS idx_delegations_parent_state
+  ON delegations(company_id,parent_task_id,state);
+CREATE INDEX IF NOT EXISTS idx_reports_task
+  ON reports(company_id,task_id);
 CREATE TABLE IF NOT EXISTS review_contexts (
   company_id TEXT NOT NULL REFERENCES companies(id), task_id TEXT NOT NULL,
   report_id TEXT NOT NULL, report_version INTEGER NOT NULL,
@@ -106,7 +113,7 @@ class Workflows:
 
     def __init__(self, store: Store, *, max_delegation_depth: int = 4):
         self.s = store
-        self.s.db.executescript(WORK_SCHEMA)
+        initialize_schema(store.db, WORK_SCHEMA)
         if max_delegation_depth < 1:
             raise ValueError('max_delegation_depth must be positive')
         self.max_depth = max_delegation_depth

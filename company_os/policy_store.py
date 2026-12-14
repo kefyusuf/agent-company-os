@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 
 from .policy import (ApprovalSnapshot, Decision, PolicyBook, PolicyContext,
                      PolicyEvaluator, PolicyRule, ScopeGrant)
-from .store import Actor, DomainError, Store, canonical
+from .store import Actor, DomainError, Store, canonical, initialize_schema
 
 
 POLICY_SCHEMA = """
@@ -222,7 +222,7 @@ class SQLitePolicyResolver:
         self.store = store
         if store.db.in_transaction:
             raise DomainError('POLICY_INITIALIZE_OUTSIDE_TRANSACTION')
-        store.db.executescript(POLICY_SCHEMA)
+        initialize_schema(store.db, POLICY_SCHEMA)
 
     def _book(self, company: str) -> tuple[PolicyBook, dict[str, int]]:
         rows=self.store.db.execute('''SELECT version FROM company_policy_versions
