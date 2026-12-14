@@ -12,6 +12,7 @@ from .gateway import CommandGateway, PolicyCommandGateway
 from .operations import ExternalOperationManager
 from .policy_store import SQLitePolicyResolver
 from .store import Actor, DomainError, Store
+from .webfetch import WebFetchConfig, WebFetchProvider
 from .workflow import Workflows
 
 __all__ = [
@@ -22,5 +23,7 @@ __all__ = [
     "PolicyCommandGateway",
     "SQLitePolicyResolver",
     "Store",
+    "WebFetchConfig",
+    "WebFetchProvider",
     "Workflows",
 ]
