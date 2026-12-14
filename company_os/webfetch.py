@@ -37,6 +37,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
+from datetime import UTC, datetime
 
 from .transport import DENY_4XX, ExternalHttpTransport
 
@@ -69,6 +70,52 @@ class WebFetchConfig:
             raise ValueError('WEBFETCH_MAX_BYTES_INVALID')
 
 
+@dataclass
+class SmokeAuthorization:
+    """Owner-controlled live-smoke window (#56): scope, expiry, bound, revocation.
+
+    Constructing this object grants nothing by itself — it only becomes
+    an authorization when the owner fills it in under the recorded GO
+    procedure. Enforcement is pre-network: a revoked, expired,
+    exhausted or off-target authorization raises before any request.
+    """
+
+    target_url: str
+    expires_at: datetime
+    max_fetches: int
+    revoked: bool = False
+    _used: int = 0
+
+    def __post_init__(self) -> None:
+        if self.expires_at.tzinfo is None or self.expires_at.utcoffset() is None:
+            raise ValueError('WEBFETCH_SMOKE_EXPIRY_INVALID')
+        if self.max_fetches < 1:
+            raise ValueError('WEBFETCH_SMOKE_BOUND_INVALID')
+
+    @property
+    def remaining(self) -> int:
+        return self.max_fetches - self._used
+
+    def check(self, url: str) -> None:
+        """Non-consuming validation (used by preflight)."""
+        if self.revoked:
+            raise ValueError('WEBFETCH_SMOKE_NOT_AUTHORIZED')
+        if datetime.now(UTC) >= self.expires_at:
+            raise ValueError('WEBFETCH_SMOKE_NOT_AUTHORIZED')
+        if url != self.target_url:
+            raise ValueError('WEBFETCH_SMOKE_NOT_AUTHORIZED')
+        if self._used >= self.max_fetches:
+            raise ValueError('WEBFETCH_SMOKE_NOT_AUTHORIZED')
+
+    def consume(self, url: str) -> None:
+        """Validate and spend one bounded fetch, before any network I/O."""
+        self.check(url)
+        self._used += 1
+
+    def revoke(self) -> None:
+        self.revoked = True
+
+
 @dataclass(frozen=True)
 class WebFetchResult:
     """One fetch's transport outcome, provenance and verification.
@@ -93,8 +140,9 @@ class WebFetchProvider:
 
     network_transport = True
 
-    def __init__(self, config: WebFetchConfig):
+    def __init__(self, config: WebFetchConfig, smoke_authorization: SmokeAuthorization | None = None):
         self.config = config
+        self._smoke = smoke_authorization
         parsed = urllib.parse.urlparse(config.url)
         # Composition: reuse the hardened transport's endpoint/origin
         # checks, address pinning and redirect/proxy denial. The
@@ -113,6 +161,8 @@ class WebFetchProvider:
         if action != self.config.action:
             raise ValueError('WEBFETCH_ACTION_NOT_ALLOWED')
         url = self._transport._endpoint(action)
+        if self._smoke is not None:
+            self._smoke.check(url)
         self._transport._validated_address(url)
 
     @staticmethod
@@ -144,6 +194,9 @@ class WebFetchProvider:
     def fetch(self) -> WebFetchResult:
         """Perform the single GET and return outcome + bounded content."""
         url = self._transport._endpoint(self.config.action)
+        if self._smoke is not None:
+            # Pre-network enforcement: raises before any request is built.
+            self._smoke.consume(url)
         # Fixed allowlisted URL (validated in config + _endpoint); GET only.
         request = urllib.request.Request(  # noqa: S310
             url,
