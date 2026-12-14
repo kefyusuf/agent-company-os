@@ -621,7 +621,7 @@ class PolicyGatewayTests(unittest.TestCase):
         self.store.db.execute('INSERT INTO policy_budgets VALUES (?,?)',('C-A',10))
         self.set_rule('operation.dispatch',role='core.ceo@1',task_required=False,
                       states=[],capabilities=['cap.planning'],cost=2)
-        self.grant('G-EXT','APT-CEO',None,'operation.dispatch','external:demo')
+        self.grant('G-EXT','APT-CEO',None,'operation.dispatch','external.demo@external:demo')
         self.store.db.execute('UPDATE policy_grants SET max_cost_units=5 WHERE company_id=? AND id=?',
                               ('C-A','G-EXT'))
         command=self.cmd('operation.dispatch',
@@ -644,7 +644,7 @@ class PolicyGatewayTests(unittest.TestCase):
         self.store.db.execute('INSERT INTO policy_budgets VALUES (?,?)',('C-A',10))
         self.set_rule('operation.dispatch',role='core.ceo@1',task_required=False,
                       states=[],capabilities=['cap.planning'],cost=2)
-        self.grant('G-EXT','APT-CEO',None,'operation.dispatch','external:demo')
+        self.grant('G-EXT','APT-CEO',None,'operation.dispatch','external.demo@external:demo')
         self.store.db.execute('UPDATE policy_grants SET max_cost_units=5 WHERE company_id=? AND id=?',
                               ('C-A','G-EXT'))
         dispatch_cmd=self.cmd('operation.dispatch',
@@ -680,10 +680,10 @@ class PolicyGatewayTests(unittest.TestCase):
                       states=[],capabilities=['cap.planning'],cost=2)
         self.set_rule('operation.recover',role='core.ceo@1',task_required=False,
                       states=[],capabilities=['cap.planning'],cost=0)
-        self.grant('G-EXT2','APT-CEO',None,'operation.dispatch','external:demo')
+        self.grant('G-EXT2','APT-CEO',None,'operation.dispatch','external.demo@external:demo')
         self.grant('G-REC2','APT-CEO',None,'operation.reconcile','company:C-A')
         self.grant('G-DEC2','APT-CEO',None,'operation.decide','company:C-A')
-        self.grant('G-REI2','APT-CEO',None,'operation.reissue','external:demo')
+        self.grant('G-REI2','APT-CEO',None,'operation.reissue','external.demo@external:demo')
         self.grant('G-RCV2','APT-CEO',None,'operation.recover','company:C-A')
         self.store.db.execute('UPDATE policy_grants SET max_cost_units=5 WHERE company_id=?',
                               ('C-A',))
@@ -819,6 +819,50 @@ class PolicyGatewayTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             gateway.execute(self.ceo,cmd)
         self.assert_denied('CONFLICT_ATTEMPT_EXISTS',lambda:gateway.execute(self.ceo,cmd))
+
+    def test_dispatch_grant_bound_to_target_action_denies_confused_deputy(self):
+        adapter=ScriptedExternalAdapter()
+        adapter.script('external.privileged','succeeded')
+        gateway=self._decision_gateway(adapter)
+        # CEO only holds a grant for external.demo@external:demo; supplying a
+        # different target_action with the same target_resource must fail closed.
+        spoofed=self.cmd('operation.dispatch',
+            {'attempt_id':'ATT-CONFUSED','target_action':'external.privileged',
+             'target_resource':'external:demo','target_payload':{'x':1}},key='op-confused')
+        self.assert_denied('AUTH_GRANT_SCOPE',lambda:gateway.execute(self.ceo,spoofed))
+        self.assertEqual(adapter._history,[])
+        self.assertEqual(self.store.db.execute(
+            'SELECT count(*) FROM operation_attempts').fetchone()[0],0)
+
+    def test_dispatch_and_reissue_persist_target_action_and_distinguish_command(self):
+        adapter=ScriptedExternalAdapter()
+        adapter.script('external.demo','unknown')
+        adapter.script('external.demo','succeeded')
+        gateway=self._decision_gateway(adapter)
+        self._unresolved_via_gateway(gateway,adapter,'ATT-TA1','op-ta1','rec-ta1')
+        first=self.store.db.execute('''SELECT action,target_action,resource_id
+            FROM operation_attempts WHERE company_id='C-A' AND id='ATT-TA1' ''').fetchone()
+        self.assertEqual(first['action'],'operation.dispatch')
+        self.assertEqual(first['target_action'],'external.demo')
+        self.assertEqual(first['resource_id'],'external:demo')
+        decide_cmd=self.cmd('operation.decide',
+            {'attempt_id':'ATT-TA1','decision_id':'DEC-TA1','decision':'reissue',
+             'expires_at':(datetime.now(timezone.utc)+timedelta(hours=1)).isoformat()},
+            key='dec-ta1')
+        gateway.execute(self.ceo,decide_cmd)
+        reissue_cmd=self.cmd('operation.reissue',
+            {'attempt_id':'ATT-TA1','decision_id':'DEC-TA1','new_attempt_id':'ATT-TA2',
+             'target_action':'external.demo','target_resource':'external:demo',
+             'target_payload':{'x':1}},key='rei-ta1')
+        self.assertEqual(gateway.execute(self.ceo,reissue_cmd)['state'],'succeeded')
+        second=self.store.db.execute('''SELECT action,target_action,resource_id
+            FROM operation_attempts WHERE company_id='C-A' AND id='ATT-TA2' ''').fetchone()
+        self.assertEqual(second['action'],'operation.reissue')
+        self.assertEqual(second['target_action'],'external.demo')
+        self.assertEqual(second['resource_id'],'external:demo')
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.store.db.execute('''UPDATE operation_attempts SET target_action='other'
+                WHERE company_id='C-A' AND id='ATT-TA2' ''')
 
 if __name__ == '__main__':
     unittest.main()

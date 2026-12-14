@@ -294,6 +294,20 @@ class TransportContractTests(unittest.TestCase):
         self.assertEqual(str(caught.exception), 'TRANSPORT_CREDENTIAL_UNAVAILABLE')
         self.assertEqual(self.provider.post_count, 0)
 
+    def test_allowed_resources_denies_mismatched_resource_pre_network(self):
+        transport = ExternalHttpTransport(
+            endpoints={'external.publish': self.provider.url('publish')},
+            allowed_origins={'127.0.0.1:%d' % self.provider.port},
+            credential_resolver=lambda url: SECRET,
+            allowed_resources={'external.publish': {'external:publish'}})
+        with self.assertRaises(ValueError) as caught:
+            transport.dispatch({
+                'action': 'external.publish', 'attempt_id': 'ATT-1',
+                'resource_id': 'external:other', 'payload_digest': 'sha256:x',
+                'transport_key': transport.transport_key('ATT-1')})
+        self.assertEqual(str(caught.exception), 'TRANSPORT_RESOURCE_NOT_ALLOWED')
+        self.assertEqual(self.provider.post_count, 0)
+
 
 class TransportPinningContractTests(unittest.TestCase):
     """T-PR3 Q3: resolve-and-validate pinning contract (resolver stub, no DNS)."""
@@ -399,7 +413,7 @@ class TransportLedgerContractTests(unittest.TestCase):
         d.execute('INSERT INTO company_policy_rules VALUES (?,?,?,?,?)',
                   ('C', 'pol@1', 'operation.dispatch', json.dumps(rule), 3))
         d.execute('INSERT INTO policy_grants VALUES (?,?,?,?,?,?,?,?,?)',
-                  ('C', 'G-EXT', 'APT', None, 'operation.dispatch', 'external:publish',
+                  ('C', 'G-EXT', 'APT', None, 'operation.dispatch', 'external.publish@external:publish',
                    (NOW + timedelta(hours=1)).isoformat(), 5, 1))
         d.execute('INSERT INTO policy_budgets VALUES (?,?)', ('C', 10))
         self.provider = FakeProviderServer()
