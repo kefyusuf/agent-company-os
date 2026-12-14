@@ -11,7 +11,7 @@
 | M4.1–M4.2 | [04 — Consistency & Contract Specification](04-m4-consistency-contracts.md) | Design review |
 | M4.3 | [Contract Freeze RC1](m4.3-contract-freeze.md) / [YAML manifest](../../contracts/core-rc1.yaml) | Review candidate, **not executable conformance** |
 | M4.4 | [Minimal Vertical Slice Plan](../implementation/m4.4-vertical-slice.md) | Planning |
-| M5.1 / M5.2 | [PR #2](https://github.com/kefyusuf/agent-company-os/pull/2) / [PR #3](https://github.com/kefyusuf/agent-company-os/pull/3) | Fixture-only implementation, stacked unmerged PRs |
+| M5.1 / M5.2 | [PR #2](https://github.com/kefyusuf/agent-company-os/pull/2) / [PR #3](https://github.com/kefyusuf/agent-company-os/pull/3) | Merged fixture-only implementation; see [PROJECT_STATUS.md](../PROJECT_STATUS.md) for M5.3–M5.5 |
 
 ## Precedence and change protocol
 
