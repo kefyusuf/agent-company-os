@@ -10,6 +10,7 @@ import json
 import tempfile
 import threading
 import unittest
+from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -17,7 +18,7 @@ from company_os.operations import ExternalOperationManager
 from company_os.policy_store import SQLitePolicyResolver
 from company_os.store import Store
 from company_os.transport import ExternalAdapter
-from company_os.webfetch import WebFetchConfig, WebFetchProvider
+from company_os.webfetch import SmokeAuthorization, WebFetchConfig, WebFetchProvider
 
 BODY = b'<html><body>fixed public page</body></html>'
 MARKER = b'RAW-FETCH-BODY-MARKER'
@@ -205,6 +206,40 @@ class WebFetchProviderTests(unittest.TestCase):
         finally:
             store.close()
             tmp.cleanup()
+
+    def test_smoke_authorization_bounds_expiry_and_revocation(self):
+        url = self.server.url('/page')
+        auth = SmokeAuthorization(
+            target_url=url,
+            expires_at=datetime.now(UTC) + timedelta(minutes=5),
+            max_fetches=1,
+        )
+        provider = WebFetchProvider(WebFetchConfig(url=url), smoke_authorization=auth)
+        self.assertTrue(provider.fetch().fetched)
+        with self.assertRaises(ValueError):
+            provider.fetch()
+        self.assertEqual(len(self.server.requests), 1)
+
+        auth2 = SmokeAuthorization(
+            target_url=url,
+            expires_at=datetime.now(UTC) + timedelta(minutes=5),
+            max_fetches=3,
+        )
+        provider2 = WebFetchProvider(WebFetchConfig(url=url), smoke_authorization=auth2)
+        auth2.revoke()
+        with self.assertRaises(ValueError):
+            provider2.fetch()
+        self.assertEqual(len(self.server.requests), 1)
+
+        expired = SmokeAuthorization(
+            target_url=url,
+            expires_at=datetime.now(UTC) - timedelta(seconds=1),
+            max_fetches=3,
+        )
+        provider3 = WebFetchProvider(WebFetchConfig(url=url), smoke_authorization=expired)
+        with self.assertRaises(ValueError):
+            provider3.preflight('webfetch.fetch')
+        self.assertEqual(len(self.server.requests), 1)
 
 
 if __name__ == '__main__':
